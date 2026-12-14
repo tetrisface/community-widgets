@@ -33,21 +33,13 @@ You can also ask for help here or in:
 
 
 # **Core features**
-- Three table views: **Raw** totals / **Share / %** / **Time Weighted** (inflation-adjusted)
 - **Graph** with three modes — stacked absolute (bar height = raw activity, splits = time-weighted shares), stacked normalized (always 100%), and overlay (independent player lines)
 - Graph time-weight toggle: raw per-window values vs time-weighted per-window values
 - Players who leave mid-game **keep their stats visible**
 - Ally team selector to isolate one team in the graph; separator between ally groups in grouped table mode
 - Drag to move, resizable panel, configurable window aggregation (1x/2x/4x/8x — higher options only appear when there is enough data)
-- Hover dropdowns for graph mode, values, grouping, team, window size and curve smoothness, each option explained; on a narrow panel they fold into one options menu
 - **Live**: between the engine's 15-second snapshots, the table updates every second and the graph runs right up to now
 - **Share lines**: in the normalized graph, a line marks each ally team's share right now, and the hovered player's share at the hovered time
-- **Hover a band** to see whose it is: the other bands dim, the player's name and value sit on the band, and their table row lights up
-- Drawn with plain OpenGL: no RmlUi needed
-
-
----------- MESSAGE LIMIT BREAK ----------
-
 
 # TROUBLESHOOTING / Problems installing or running
 
