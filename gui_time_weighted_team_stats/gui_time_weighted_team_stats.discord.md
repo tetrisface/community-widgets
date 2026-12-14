@@ -4,13 +4,10 @@
 Raw totals lie. In a long game the last 5 minutes of eco output can make the first 20 irrelevant by numbers alone. This widget deflates each stat window-by-window using that stat's own per-window team total as the divisor — so early damage, early metal production, and early support all count at fair weight relative to when they happened.
 # 1. Install
 
-### __Chobby plugin__
-Install via the chobby included plugins downloader
-
 ### __Scripted Automatic__
 On Windows with BAR installed in the default location open powershell and run:
 ```pwsh
-$n="gui_time_weighted_team_stats"; $d="$env:LOCALAPPDATA\Programs\Beyond-All-Reason\data\LuaUI\Widgets\$n"; $u="https://raw.githubusercontent.com/tetrisface/community-widgets/main/$n/$n"; New-Item -ItemType Directory -Force $d | Out-Null; 'lua','rml','rcss'|%{iwr "$u.$_" -OutFile "$d\$n.$_"}
+$n="gui_time_weighted_team_stats"; $d="$env:LOCALAPPDATA\Programs\Beyond-All-Reason\data\LuaUI\Widgets\$n"; $u="https://raw.githubusercontent.com/tetrisface/community-widgets/main/$n"; New-Item -ItemType Directory -Force "$d\include" | Out-Null; Remove-Item "$d\$n.rml","$d\$n.rcss" -ErrorAction SilentlyContinue; "$n.lua",'include/stats_engine.lua','include/live.lua','include/theme.lua','include/controls.lua','include/layout.lua','include/graph_model.lua','include/paint.lua','include/render.lua'|%{iwr "$u/$_" -OutFile "$d\$_"}
 ```
 ### __Manual__
 1. Open `%LOCALAPPDATA%\Programs\Beyond-All-Reason\data\LuaUI\Widgets`
@@ -23,8 +20,7 @@ LuaUI/
 └─ Widgets/
    └─ gui_time_weighted_team_stats/
       ├─ gui_time_weighted_team_stats.lua
-      ├─ gui_time_weighted_team_stats.rml
-      └─ gui_time_weighted_team_stats.rcss
+      └─ include/  (8 .lua files)
 ```
 # 2. Enable
 Restart BAR or run `/luaui reload`, then enable **Time Weighted Team Stats** in the widget list (F11).
@@ -43,6 +39,15 @@ You can also ask for help here or in:
 - Players who leave mid-game **keep their stats visible**
 - Ally team selector to isolate one team in the graph; separator between ally groups in grouped table mode
 - Drag to move, resizable panel, configurable window aggregation (1x/2x/4x/8x — higher options only appear when there is enough data)
+- Hover dropdowns for graph mode, values, grouping, team, window size and curve smoothness, each option explained; on a narrow panel they fold into one options menu
+- **Live**: between the engine's 15-second snapshots, the table updates every second and the graph runs right up to now
+- **Share lines**: in the normalized graph, a line marks each ally team's share right now, and the hovered player's share at the hovered time
+- **Hover a band** to see whose it is: the other bands dim, the player's name and value sit on the band, and their table row lights up
+- Drawn with plain OpenGL: no RmlUi needed
+
+
+---------- MESSAGE LIMIT BREAK ----------
+
 
 # TROUBLESHOOTING / Problems installing or running
 

@@ -1,12 +1,7 @@
-if not RmlUi then
-	return
-end
-
 local widget = widget ---@type Widget
 local WIDGET_NAME = 'Time Weighted Team Stats'
-local MODEL_NAME = 'weighted_team_stats'
-local RML_PATH = 'LuaUI/Widgets/gui_time_weighted_team_stats/gui_time_weighted_team_stats.rml'
-local STATS_UPDATE_FREQUENCY = 60 -- ~2 seconds
+local STATS_PERIOD_FRAMES = 450 -- the engine's TeamStatistics::statsPeriod (15 s): one snapshot each
+local LIVE_UPDATE_FRAMES = 30 -- the engine's TEAM_SLOWUPDATE_RATE: its running totals change this often
 local LOBBY_OVERLAY_MESSAGE_PREFIX = 'LobbyOverlayActive'
 
 function widget:GetInfo()
@@ -39,21 +34,10 @@ local spSetConfigString = Spring.SetConfigString
 local spGetViewGeometry = Spring.GetViewGeometry
 local spGetMouseState = Spring.GetMouseState
 
-local Utilities = (BAR and BAR.Utilities) or Spring.Utilities
-local isRaptors = Utilities.Gametype.IsRaptors()
-local isScavengers = Utilities.Gametype.IsScavengers()
 
-local glColor = gl.Color
-local glRect = gl.Rect
-local glBeginEnd = gl.BeginEnd
-local glVertex = gl.Vertex
-local glLineWidth = gl.LineWidth
-local glText = gl.Text
 local glCreateList = gl.CreateList
 local glCallList = gl.CallList
 local glDeleteList = gl.DeleteList
-local GL_TRIANGLE_STRIP = GL.TRIANGLE_STRIP
-local GL_LINE_STRIP = GL.LINE_STRIP
 
 local math_max = math.max
 local math_min = math.min
@@ -61,334 +45,28 @@ local math_floor = math.floor
 local string_format = string.format
 
 --------------------------------------------------------------------------------
--- Layer A: Stats Engine (pure math, no Spring API)
+-- Modules (Layer A, the stats engine, is stats_engine.lua)
 --------------------------------------------------------------------------------
 
-local StatsEngine = {}
-
-StatsEngine.STAT_KEYS = {
-	'damageDealt', 'damageReceived',
-	'metalProduced', 'metalUsed', 'metalExcess', 'metalSent', 'metalReceived',
-	'energyProduced', 'energyUsed', 'energyExcess', 'energySent', 'energyReceived',
-	'unitsProduced', 'unitsKilled', 'unitsDied',
-}
-
-StatsEngine.INDEX_WEIGHTS = {
-	damageDealt = 0.20,
-	metalProduced = 0.15,
-	energyProduced = 0.10,
-	metalExcess = 0.15,
-	energyExcess = 0.10,
-	metalSent = 0.10,
-	energySent = 0.05,
-	unitsKilled = 0.10,
-	metalUsed = 0.05,
-}
-
---- Compute per-window deltas from cumulative snapshots.
---- @param snapshots table[] Array of cumulative stat snapshots with .frame field
---- @return table[] deltas Array of per-window delta tables with .frame and .dt fields
-function StatsEngine.ComputeDeltas(snapshots)
-	local deltas = {}
-	for i = 2, #snapshots do
-		local prev = snapshots[i - 1]
-		local curr = snapshots[i]
-		local delta = { frame = curr.frame }
-		delta.dt = curr.frame - prev.frame
-		if delta.dt <= 0 then
-			delta.dt = 1
-		end
-		for _, key in ipairs(StatsEngine.STAT_KEYS) do
-			local val = (curr[key] or 0) - (prev[key] or 0)
-			delta[key] = math_max(val, 0) -- clamp negative deltas (shouldn't happen but guard)
-		end
-		deltas[#deltas + 1] = delta
-	end
-	return deltas
-end
-
---- Aggregate consecutive deltas into larger windows.
---- @param deltas table[] Array of per-window delta tables
---- @param factor number Number of deltas to merge into one window
---- @return table[] aggregated Array of aggregated delta tables
-function StatsEngine.AggregateDeltas(deltas, factor)
-	if factor <= 1 then return deltas end
-	local result = {}
-	for i = 1, #deltas, factor do
-		local merged = { frame = 0, dt = 0 }
-		for _, key in ipairs(StatsEngine.STAT_KEYS) do
-			merged[key] = 0
-		end
-		local count = 0
-		for j = i, math_min(i + factor - 1, #deltas) do
-			local d = deltas[j]
-			merged.frame = d.frame -- use last frame in group
-			merged.dt = merged.dt + d.dt
-			for _, key in ipairs(StatsEngine.STAT_KEYS) do
-				merged[key] = merged[key] + (d[key] or 0)
-			end
-			count = count + 1
-		end
-		if count > 0 then
-			result[#result + 1] = merged
-		end
-	end
-	return result
-end
-
---- Smoothing modes for share computation.
---- 'laplace': Bayesian smoothing — adds a prior so low-activity windows pull toward 1/N.
---- 'relativistic': Weight each window's share contribution by its deflated magnitude.
----                  Low-activity windows contribute less. Uses deflation to keep early windows relevant.
-StatsEngine.SMOOTHING_MODES = { 'laplace', 'relativistic' }
-
---- Compute weighted stats for all teams in an ally group.
---- @param allDeltas table<number, table[]> Map of teamID -> deltas array
---- @param smoothingMode string 'laplace' or 'relativistic'
---- @return table<number, table<string, number>> shares Map of teamID -> { statKey -> average_share }
---- @return table<number, table<string, number>> deflated Map of teamID -> { statKey -> deflated_total }
---- @return table<number, table<string, number[]>> perWindowShares Map of teamID -> { statKey -> share_per_window[] }
---- @return table<number, table<string, number[]>> perWindowRaw Map of teamID -> { statKey -> raw_delta_per_window[] }
---- @return table<number, table<string, number[]>> perWindowDeflated Map of teamID -> { statKey -> deflated_delta_per_window[] }
---- @return table<number, table<string, number>> efficiency Map of teamID -> { damagePerMetal, damagePerEnergy, damagePerResource }
-function StatsEngine.ComputeWeightedStats(allDeltas, smoothingMode)
-	smoothingMode = smoothingMode or 'laplace'
-
-	local teamIDs = {}
-	local windowCount = math.huge
-	for teamID, deltas in pairs(allDeltas) do
-		teamIDs[#teamIDs + 1] = teamID
-		if #deltas < windowCount then
-			windowCount = #deltas
-		end
-	end
-	if windowCount == 0 or windowCount == math.huge then
-		return {}, {}, {}, {}, {}, {}
-	end
-
-	-- Initialize result tables
-	local shares = {}
-	local deflated = {}
-	local perWindowShares = {}
-	local perWindowRaw = {}
-	local perWindowDeflated = {}
-	for _, teamID in ipairs(teamIDs) do
-		shares[teamID] = {}
-		deflated[teamID] = {}
-		perWindowShares[teamID] = {}
-		perWindowRaw[teamID] = {}
-		perWindowDeflated[teamID] = {}
-		for _, key in ipairs(StatsEngine.STAT_KEYS) do
-			shares[teamID][key] = 0
-			deflated[teamID][key] = 0
-			perWindowShares[teamID][key] = {}
-			perWindowRaw[teamID][key] = {}
-			perWindowDeflated[teamID][key] = {}
-		end
-	end
-
-	local numPlayers = #teamIDs
-
-	-- Compute per-window stats
-	for _, statKey in ipairs(StatsEngine.STAT_KEYS) do
-		-- Per-stat deflator: each stat is deflated by its own per-window total.
-		-- This means every stat's deflated per-window sum is constant (= window-1 total),
-		-- so player shares are truly inflation-adjusted for that specific stat.
-		local statDeflators = {}
-		for w = 1, windowCount do
-			local total = 0
-			for _, teamID in ipairs(teamIDs) do
-				local val = allDeltas[teamID][w][statKey] or 0
-				if val > 0 then total = total + val end
-			end
-			statDeflators[w] = math_max(total, 1)
-		end
-		local baseStatDeflator = statDeflators[1]
-
-		-- First pass: compute totals needed for smoothing
-		local totalAcrossAllWindows = 0
-		for w = 1, windowCount do
-			for _, teamID in ipairs(teamIDs) do
-				local val = allDeltas[teamID][w][statKey] or 0
-				if val > 0 then
-					totalAcrossAllWindows = totalAcrossAllWindows + val
-				end
-			end
-		end
-
-		-- Laplace prior (used in 'laplace' mode)
-		local priorDivisor = windowCount * numPlayers
-		local prior = priorDivisor > 0 and (totalAcrossAllWindows / priorDivisor) or 0
-
-		-- Relativistic: track total deflated weight for normalization
-		local totalDeflatedWeight = 0
-
-		for w = 1, windowCount do
-			-- Sum across teams for this window
-			local windowTotal = 0
-			for _, teamID in ipairs(teamIDs) do
-				local val = allDeltas[teamID][w][statKey] or 0
-				if val > 0 then
-					windowTotal = windowTotal + val
-				end
-			end
-
-			local deflationRatio = baseStatDeflator / statDeflators[w]
-
-			-- In relativistic mode, each window's weight is its deflated total
-			-- This means early windows (boosted by deflation) contribute more,
-			-- but tiny-activity windows still contribute proportionally little
-			local windowDeflatedTotal = windowTotal * deflationRatio
-			if smoothingMode == 'relativistic' then
-				totalDeflatedWeight = totalDeflatedWeight + windowDeflatedTotal
-			end
-
-			for _, teamID in ipairs(teamIDs) do
-				local val = allDeltas[teamID][w][statKey] or 0
-				if val < 0 then
-					val = 0
-				end
-
-				-- Compute share based on smoothing mode
-				local share
-				if smoothingMode == 'relativistic' then
-					-- Raw share (no smoothing), will be magnitude-weighted below
-					if windowTotal > 0 then
-						share = val / windowTotal
-					else
-						share = 0
-					end
-					-- Weight this window's share by its deflated magnitude
-					shares[teamID][statKey] = shares[teamID][statKey] + share * windowDeflatedTotal
-				else
-					-- Laplace-smoothed contribution share
-					-- (val + prior) / (windowTotal + numPlayers * prior)
-					-- When windowTotal >> prior: converges to val/windowTotal
-					-- When windowTotal << prior: converges to 1/numPlayers
-					local denom = windowTotal + numPlayers * prior
-					share = denom > 0 and (val + prior) / denom or (1 / numPlayers)
-					shares[teamID][statKey] = shares[teamID][statKey] + share
-				end
-				perWindowShares[teamID][statKey][w] = share
-
-				-- Raw per-window
-				perWindowRaw[teamID][statKey][w] = val
-
-				-- Deflated value
-				local deflatedVal = val * deflationRatio
-				deflated[teamID][statKey] = deflated[teamID][statKey] + deflatedVal
-				perWindowDeflated[teamID][statKey][w] = deflatedVal
-			end
-		end
-
-		-- Normalize shares
-		for _, teamID in ipairs(teamIDs) do
-			if smoothingMode == 'relativistic' then
-				-- Divide by total deflated weight (magnitude-weighted average)
-				if totalDeflatedWeight > 0 then
-					shares[teamID][statKey] = shares[teamID][statKey] / totalDeflatedWeight
-				else
-					shares[teamID][statKey] = 1 / numPlayers
-				end
-			else
-				-- Simple average across windows (Laplace already smoothed per-window)
-				shares[teamID][statKey] = shares[teamID][statKey] / windowCount
-			end
-		end
-	end
-
-	-- Rescale deflated totals so they're on a comparable magnitude to raw totals.
-	-- Deflated values are in "window 1 units" which can be tiny late game.
-	-- This preserves relative proportions between players while making numbers readable.
-	for _, statKey in ipairs(StatsEngine.STAT_KEYS) do
-		local totalRaw = 0
-		local totalDefl = 0
-		for _, teamID in ipairs(teamIDs) do
-			local lastSnap = allDeltas[teamID]
-			local rawSum = 0
-			for w = 1, windowCount do
-				rawSum = rawSum + (lastSnap[w][statKey] or 0)
-			end
-			totalRaw = totalRaw + rawSum
-			totalDefl = totalDefl + deflated[teamID][statKey]
-		end
-		if totalDefl > 0 then
-			local scale = totalRaw / totalDefl
-			for _, teamID in ipairs(teamIDs) do
-				deflated[teamID][statKey] = deflated[teamID][statKey] * scale
-				local pw = perWindowDeflated[teamID][statKey]
-				for w = 1, #pw do
-					pw[w] = pw[w] * scale
-				end
-			end
-		end
-	end
-
-	-- Compute inter-player efficiency: damage output relative to resource consumption
-	-- "How much damage did you deal per unit of resources you consumed?"
-	-- Helper to safely divide, returning 0 on NaN/inf
-	local function safeDivide(a, b)
-		if b <= 0 then
-			return 0
-		end
-		local result = a / b
-		if result ~= result or result == math.huge or result == -math.huge then
-			return 0
-		end
-		return result
-	end
-
-	local efficiency = {}
-	for _, teamID in ipairs(teamIDs) do
-		local dmgShare = shares[teamID].damageDealt or 0
-		local metalShare = shares[teamID].metalUsed or (1 / numPlayers)
-		local energyShare = shares[teamID].energyUsed or (1 / numPlayers)
-		local resourceShare = (metalShare + energyShare) / 2
-
-		efficiency[teamID] = {
-			-- Ratio of damage share to resource share
-			-- > 1.0 means dealing more damage than your resource consumption would predict
-			-- < 1.0 means consuming more resources than your damage output justifies
-			damagePerResource = safeDivide(dmgShare, resourceShare),
-			damagePerMetal = safeDivide(dmgShare, metalShare),
-			damagePerEnergy = safeDivide(dmgShare, energyShare),
-		}
-	end
-
-	return shares, deflated, perWindowShares, perWindowRaw, perWindowDeflated, efficiency
-end
-
---- Compute a composite contribution index from a player's share row.
---- @param shareRow table<string, number> Map of statKey -> average_share
---- @return number index 0-100 contribution index
-function StatsEngine.ComputeContributionIndex(shareRow)
-	local index = 0
-	local totalWeight = 0
-	for statKey, weight in pairs(StatsEngine.INDEX_WEIGHTS) do
-		local val = shareRow[statKey]
-		-- Guard against NaN (NaN ~= NaN in Lua)
-		if val and val == val then
-			index = index + val * weight
-			totalWeight = totalWeight + weight
-		end
-	end
-	if totalWeight > 0 then
-		index = index / totalWeight
-	end
-	-- Clamp to 0-100 range
-	local result = math_floor(index * 100 + 0.5)
-	if result ~= result then
-		result = 0
-	end
-	return math_max(0, math_min(100, result))
-end
+local INCLUDE = 'LuaUI/Widgets/gui_time_weighted_team_stats/include/'
+local StatsEngine = VFS.Include(INCLUDE .. 'stats_engine.lua')
+local Live = VFS.Include(INCLUDE .. 'live.lua')
+local Theme = VFS.Include(INCLUDE .. 'theme.lua')
+local Controls = VFS.Include(INCLUDE .. 'controls.lua')
+local Layout = VFS.Include(INCLUDE .. 'layout.lua')
+local GraphModel = VFS.Include(INCLUDE .. 'graph_model.lua')
+local Paint = VFS.Include(INCLUDE .. 'paint.lua')
+local Render = VFS.Include(INCLUDE .. 'render.lua')
 
 --------------------------------------------------------------------------------
 -- Layer B: Data Collection (Spring API)
 --------------------------------------------------------------------------------
 
 local gaiaTeamID
-local cachedSnapshotCounts = {} -- [teamID] = last known snapshot count
+-- Each team's frozen snapshots and their deltas, each fetched and computed once: a new snapshot only
+-- fetches what froze since. The engine's last history entry is its running record, which the live
+-- update reads instead.
+local teamHistory = {} -- [teamID] = { snapshots = table[], deltas = table[] }
 
 local function GetGaiaAllyTeamID()
 	if not gaiaTeamID then
@@ -397,18 +75,17 @@ local function GetGaiaAllyTeamID()
 	return select(6, spGetTeamInfo(gaiaTeamID, false))
 end
 
+--- An ally team in the game whose stats are readable: a spectator's Player View reads only the
+--- viewed ally team's, as players read only their own, until the game is over.
 local function IsSelectableAllyTeam(allyID)
 	if allyID == nil then
 		return true
 	end
-
-	local gaiaAllyID = GetGaiaAllyTeamID()
-	for _, liveAllyID in ipairs(spGetAllyTeamList()) do
-		if liveAllyID == allyID and liveAllyID ~= gaiaAllyID then
-			return true
-		end
+	if allyID == GetGaiaAllyTeamID() then
+		return false
 	end
-	return false
+	local teams = spGetTeamList(allyID)
+	return teams ~= nil and teams[1] ~= nil and spGetTeamStatsHistory(teams[1]) ~= nil
 end
 
 local function HasSelectableAllyTeams()
@@ -421,9 +98,37 @@ local function HasSelectableAllyTeams()
 	return false
 end
 
---- Collect all team stat snapshots grouped by allyTeam.
---- @return table<number, table<number, table[]>> allyTeamSnapshots Map of allyTeamID -> { teamID -> snapshots[] }
-local function CollectAllTeamSnapshots()
+--- A team's history, after fetching the snapshots frozen since the last call and their deltas.
+--- @return table|nil history { snapshots, deltas }, nil while the team has no frozen snapshot
+local function FetchHistory(teamID)
+	local count = spGetTeamStatsHistory(teamID)
+	if not count or count < 2 then
+		return nil
+	end
+	local history = teamHistory[teamID]
+	if not history then
+		history = { snapshots = {}, deltas = {} }
+		teamHistory[teamID] = history
+	end
+	local snapshots, deltas = history.snapshots, history.deltas
+	local have = #snapshots
+	if count - 1 > have then
+		local fresh = spGetTeamStatsHistory(teamID, have + 1, count - 1)
+		if fresh then
+			for _, snapshot in ipairs(fresh) do
+				snapshots[#snapshots + 1] = snapshot
+			end
+			for i = math_max(2, have + 1), #snapshots do
+				deltas[i - 1] = StatsEngine.ComputeDelta(snapshots[i - 1], snapshots[i])
+			end
+		end
+	end
+	return history
+end
+
+--- Every team's history, grouped by ally team, fetching only what is new.
+--- @return table<number, table<number, table>> allyHistories Map of allyTeamID -> { teamID -> history }
+local function CollectTeamHistories()
 	local result = {}
 	local gaiaAllyID = GetGaiaAllyTeamID()
 
@@ -431,20 +136,17 @@ local function CollectAllTeamSnapshots()
 		if allyID ~= gaiaAllyID then
 			local teams = spGetTeamList(allyID)
 			if teams then
-				local allySnapshots = {}
+				local allyHistories = {}
 				local hasData = false
 				for _, teamID in ipairs(teams) do
-					local range = spGetTeamStatsHistory(teamID)
-					if range and range > 1 then
-						local history = spGetTeamStatsHistory(teamID, 0, range)
-						if history and #history > 1 then
-							allySnapshots[teamID] = history
-							hasData = true
-						end
+					local history = FetchHistory(teamID)
+					if history then
+						allyHistories[teamID] = history
+						hasData = true
 					end
 				end
 				if hasData then
-					result[allyID] = allySnapshots
+					result[allyID] = allyHistories
 				end
 			end
 		end
@@ -453,9 +155,8 @@ local function CollectAllTeamSnapshots()
 end
 
 --- Check if new snapshot data is available.
---- @return boolean hasNew True if any team has new snapshots since last check
+--- @return boolean hasNew True if any team has snapshots frozen since the last fetch
 local function HasNewSnapshots()
-	local hasNew = false
 	local gaiaAllyID = GetGaiaAllyTeamID()
 
 	for _, allyID in ipairs(spGetAllyTeamList()) do
@@ -463,16 +164,51 @@ local function HasNewSnapshots()
 			local teams = spGetTeamList(allyID)
 			if teams then
 				for _, teamID in ipairs(teams) do
-					local range = spGetTeamStatsHistory(teamID)
-					if range and range ~= (cachedSnapshotCounts[teamID] or 0) then
-						cachedSnapshotCounts[teamID] = range
-						hasNew = true
+					local count = spGetTeamStatsHistory(teamID)
+					local history = teamHistory[teamID]
+					if count and count - 1 > (history and #history.snapshots or 0) then
+						return true
 					end
 				end
 			end
 		end
 	end
-	return hasNew
+	return false
+end
+
+--- The engine's running totals for a team, the record its next snapshot freezes, written into
+--- `out`. Number-only calls, so reading allocates nothing. Units produced are not among them.
+--- @return boolean readable False where the stats history is not readable either
+local function ReadLiveTotals(teamID, out)
+	local mUsed, mProduced, mExcess, mReceived, mSent = Spring.GetTeamResourceStats(teamID, 'm')
+	if not mUsed then
+		return false
+	end
+	local eUsed, eProduced, eExcess, eReceived, eSent = Spring.GetTeamResourceStats(teamID, 'e')
+	out.metalUsed, out.metalProduced, out.metalExcess, out.metalReceived, out.metalSent = mUsed, mProduced, mExcess, mReceived, mSent
+	out.energyUsed, out.energyProduced, out.energyExcess, out.energyReceived, out.energySent = eUsed, eProduced, eExcess, eReceived, eSent
+	out.damageDealt, out.damageReceived = Spring.GetTeamDamageStats(teamID)
+	out.unitsKilled, out.unitsDied = Spring.GetTeamUnitStats(teamID)
+	return true
+end
+
+--- The ally team the graph shows unless one was picked (see Controls.DefaultAllyTeam). Gadget-run
+--- AI teams are the ones with a Lua AI.
+local function DefaultAllyTeam()
+	local gaiaAllyID = GetGaiaAllyTeamID()
+	local allyTeams = {}
+	for _, allyID in ipairs(spGetAllyTeamList()) do
+		if allyID ~= gaiaAllyID then
+			local teams = spGetTeamList(allyID) or {}
+			local gadgetAI = #teams > 0
+			for _, teamID in ipairs(teams) do
+				local luaAI = Spring.GetTeamLuaAI(teamID)
+				gadgetAI = gadgetAI and luaAI ~= nil and luaAI ~= ''
+			end
+			allyTeams[#allyTeams + 1] = { allyID = allyID, gadgetAI = gadgetAI }
+		end
+	end
+	return Controls.DefaultAllyTeam(allyTeams)
 end
 
 --- Get player name and color for a team.
@@ -496,23 +232,24 @@ local function GetTeamPlayerInfo(teamID)
 end
 
 --------------------------------------------------------------------------------
--- Layer C: Widget Lifecycle & RML Binding
+-- Layer C: Widget Lifecycle & GL Panel
 --------------------------------------------------------------------------------
 
 -- Widget state
-local document
-local dm_handle
 local frameCounter = 0
 local dataDirty = false
 local graphDirty = false
+local liveDirty = false -- a live update changed the rows' values and moved the graph's live point
+local layoutDirty = true
+local fontsDirty = true
 
 -- UI state
 local DEFAULT_VIEW_WIDTH = 2560
 local DEFAULT_VIEW_HEIGHT = 1440
-local DEFAULT_WIDGET_X = 2082
-local DEFAULT_WIDGET_Y = 338
-local DEFAULT_WIDGET_WIDTH = 476
-local DEFAULT_WIDGET_HEIGHT = 599
+local DEFAULT_WIDGET_X = 1886
+local DEFAULT_WIDGET_Y = 148
+local DEFAULT_WIDGET_WIDTH = 668
+local DEFAULT_WIDGET_HEIGHT = 608
 local DEFAULT_RIGHT_MARGIN = DEFAULT_VIEW_WIDTH - DEFAULT_WIDGET_X - DEFAULT_WIDGET_WIDTH
 local VIEWPORT_MARGIN = 8
 local TITLE_BAR_HEIGHT = 25
@@ -524,7 +261,7 @@ local widgetPosX = DEFAULT_WIDGET_X
 local widgetPosY = DEFAULT_WIDGET_Y
 local widgetWidth = DEFAULT_WIDGET_WIDTH
 local widgetHeight = DEFAULT_WIDGET_HEIGHT
-local tableVisible = true
+local tableVisible = false
 local graphVisible = true
 local viewMode = 'time_weighted' -- 'raw' | 'share' | 'time_weighted'
 local activeStat = 'metalProduced'
@@ -535,62 +272,58 @@ local sortKey = 'metalProduced' -- nil = sort by contribution index, or a stat k
 local sortAscending = false
 local groupByAlly = true
 local selectedAllyTeam = nil -- nil = all ally teams shown, or a specific allyTeamID
-local fontScale1 = 1.0  -- title bar + stat selector buttons
-local fontScale2 = 1.0  -- graph labels, tooltips, guidelines
-local fontScale3 = 1.0  -- table columns and cells
-local isCtrlDown = false
+local preferredAllyTeam = nil -- the user's own pick, the one saved; nil = all or none yet
+local fontScale1 = 1.4  -- title bar + stat selector buttons
+local fontScale2 = 1.2  -- graph labels, tooltips, guidelines
+local fontScale3 = 1.3  -- table columns and cells
 local windowAggregation = 8 -- merge N engine snapshots into one window
+local curveSmoothing = 0 -- graph curves: 0 straight, 1 through every window, 2-3 averaged (GraphModel.Build)
 local lobbyOverlayActive = false
 local closedByUser = false -- X hides until the next game or LuaUI reload, without disabling the widget
-local lastDocumentHiddenState = nil
 local loadedPositionFromConfig = false
 local loadedSizeFromConfig = false
 local SELECTED_ALLY_TEAM_CONFIG_KEY = 'WeightedTeamStats_SelectedAllyTeam'
 local SELECTED_ALLY_TEAM_ALL = 'all'
-local SELECTED_ALLY_TEAM_MISSING = '__missing__'
 
-local function ShouldHideDocument()
+local function ShouldHidePanel()
 	return closedByUser or spIsGUIHidden() or lobbyOverlayActive
 end
 
-local function UpdateDocumentVisibility()
-	if not document then
-		return
-	end
-
-	local isHidden = ShouldHideDocument()
-	if isHidden == lastDocumentHiddenState then
-		return
-	end
-
-	lastDocumentHiddenState = isHidden
-	if isHidden then
-		document:Hide()
-	else
-		document:Show()
-	end
-end
-
 -- Cached computation results
-local cachedShares = {}
-local cachedDeflated = {}
-local cachedPerWindowShares = {}
-local cachedPerWindowRaw = {}
-local cachedPerWindowDeflated = {}
-local cachedRawTotals = {} -- [teamID][statKey] = cumulative raw total
-local cachedEfficiency = {} -- [teamID] = { damagePerResource, damagePerMetal, damagePerEnergy }
-local cachedPerWindowDmgPerRes = {} -- [teamID][w] = damageShare / resourceShare per window
-local cachedPerWindowDmgEff = {}    -- [teamID][w] = damageDealt / damageReceived per window
-local cachedAllyTeams = {} -- { { allyID=N, teamIDs={...} }, ... }
-local cachedTeamInfo = {} -- [teamID] = { name=str, r=N, g=N, b=N }
-local windowCount = 0
+local cache = {
+	shares = {},
+	deflated = {},
+	perWindowShares = {},
+	perWindowRaw = {},
+	perWindowDeflated = {},
+	rawTotals = {}, -- [teamID][statKey] = cumulative raw total
+	efficiency = {}, -- [teamID] = { damagePerResource, damagePerMetal, damagePerEnergy }
+	perWindowDmgPerRes = {}, -- [teamID][w] = damageShare / resourceShare per window
+	perWindowDmgEff = {}, -- [teamID][w] = damageDealt / damageReceived per window
+	allyTeams = {}, -- { { allyID=N, teamIDs={...} }, ... }
+	teamInfo = {}, -- [teamID] = { name=str, r=N, g=N, b=N }
+}
+local windowCount = 0 -- complete windows; the per-window series hold the live point after them
 local windowFrames = {} -- frame numbers for X-axis
+local snapshotDeltaCount = 0 -- engine snapshot intervals before aggregation
 
--- Graph display list
-local graphDisplayList
-local graphMaxVal = 0 -- Y-axis max stored at display-list build time for label rendering
-local graphWindowCount = 0 -- effective window count after trimming trailing sparse windows
+-- The window in progress (see live.lua): the engine's running totals added between snapshots.
+-- `window` is { startIndex, startFrame, length } once there are stats.
+local inProgress = {
+	fraction = 1, -- how far the window is, 0..1
+	groups = {}, -- Live.Freeze result per ally group with stats
+	snapshots = {}, -- [teamID] = cumulative snapshots, without the running record
+	totals = {}, partial = {}, trailing = {}, -- [teamID][statKey], reused each update
+	trailingStart = {}, -- [statKey], reused each update
+}
+
+-- Graph shape
+local graphShape -- GraphModel.Build result, nil while there is too little to draw
+local graphTail -- the shape from the first gap the live point bends, rebuilt on each live update
+local graphMaxVal = 0 -- Y-axis max of the current shape, for the axis and crosshair labels
+local graphWindowCount = 0 -- knots drawn: the complete windows and the live point
 local graphTeamsInDrawOrder = {} -- bottom-to-top for stacked graphs; first-to-last for overlay graphs
+local graphAllyGroups = {} -- { first, last } bands of each ally team, bottom to top, while allies are kept together
 
 -- Number formatting
 local function FormatSI(value)
@@ -691,13 +424,10 @@ local function SaveSize()
 end
 
 local function DecodeSelectedAllyTeamConfig(value)
-	if value == SELECTED_ALLY_TEAM_MISSING then
-		return nil, false
-	end
 	if value == nil or value == '' or value == SELECTED_ALLY_TEAM_ALL then
-		return nil, true
+		return nil
 	end
-	return tonumber(value), true
+	return tonumber(value)
 end
 
 local function EncodeSelectedAllyTeamConfig(allyID)
@@ -772,26 +502,25 @@ local function ApplyLayoutDefaultsAndRecovery()
 end
 
 local function LoadUIState()
-	viewMode = spGetConfigString('WeightedTeamStats_ViewMode', 'raw')
+	viewMode = spGetConfigString('WeightedTeamStats_ViewMode', 'time_weighted')
 	activeStat = spGetConfigString('WeightedTeamStats_ActiveStat', 'metalProduced')
 	graphMode = spGetConfigString('WeightedTeamStats_GraphMode', 'normalized')
 	graphDeflated = spGetConfigString('WeightedTeamStats_GraphDeflated', 'true') == 'true'
-	tableVisible = spGetConfigString('WeightedTeamStats_TableVisible', 'true') == 'true'
+	tableVisible = spGetConfigString('WeightedTeamStats_TableVisible', 'false') == 'true'
 	graphVisible = spGetConfigString('WeightedTeamStats_GraphVisible', 'true') == 'true'
 	windowAggregation = tonumber(spGetConfigString('WeightedTeamStats_WindowAggregation', '8')) or 8
+	curveSmoothing = tonumber(spGetConfigString('WeightedTeamStats_CurveSmoothing', '0')) or 0
 	groupByAlly = spGetConfigString('WeightedTeamStats_GroupByAlly', 'true') == 'true'
-	fontScale1 = tonumber(spGetConfigString('WeightedTeamStats_FontScale1', '1.0')) or 1.0
-	fontScale2 = tonumber(spGetConfigString('WeightedTeamStats_FontScale2', '1.0')) or 1.0
-	fontScale3 = tonumber(spGetConfigString('WeightedTeamStats_FontScale3', '1.0')) or 1.0
+	fontScale1 = tonumber(spGetConfigString('WeightedTeamStats_FontScale1', '1.4')) or 1.4
+	fontScale2 = tonumber(spGetConfigString('WeightedTeamStats_FontScale2', '1.2')) or 1.2
+	fontScale3 = tonumber(spGetConfigString('WeightedTeamStats_FontScale3', '1.3')) or 1.3
 	local savedSortKey = spGetConfigString('WeightedTeamStats_SortKey', 'metalProduced')
 	sortKey = savedSortKey ~= '' and savedSortKey or nil
 	sortAscending = spGetConfigString('WeightedTeamStats_SortAscending', 'false') == 'true'
-	local savedAllyTeamRaw = spGetConfigString(SELECTED_ALLY_TEAM_CONFIG_KEY, SELECTED_ALLY_TEAM_MISSING)
-	local savedAllyTeam, hasSavedAllyTeam = DecodeSelectedAllyTeamConfig(savedAllyTeamRaw)
-	selectedAllyTeam = savedAllyTeam
-	if not hasSavedAllyTeam and (isRaptors or isScavengers) then
-		selectedAllyTeam = 0 -- Team 1 (players)
-	end
+	preferredAllyTeam = DecodeSelectedAllyTeamConfig(spGetConfigString(SELECTED_ALLY_TEAM_CONFIG_KEY, SELECTED_ALLY_TEAM_ALL))
+	-- The game's default stands in for "all" without being saved over it, so the next game still
+	-- starts from the user's own pick.
+	selectedAllyTeam = preferredAllyTeam or DefaultAllyTeam()
 end
 
 local function SaveUIState()
@@ -803,68 +532,112 @@ local function SaveUIState()
 	spSetConfigString('WeightedTeamStats_TableVisible', tostring(tableVisible))
 	spSetConfigString('WeightedTeamStats_GraphVisible', tostring(graphVisible))
 	spSetConfigString('WeightedTeamStats_WindowAggregation', tostring(windowAggregation))
+	spSetConfigString('WeightedTeamStats_CurveSmoothing', tostring(curveSmoothing))
 	spSetConfigString('WeightedTeamStats_GroupByAlly', tostring(groupByAlly))
 	spSetConfigString('WeightedTeamStats_FontScale1', tostring(fontScale1))
 	spSetConfigString('WeightedTeamStats_FontScale2', tostring(fontScale2))
 	spSetConfigString('WeightedTeamStats_FontScale3', tostring(fontScale3))
 	spSetConfigString('WeightedTeamStats_SortKey', sortKey or '')
 	spSetConfigString('WeightedTeamStats_SortAscending', tostring(sortAscending))
-	spSetConfigString(SELECTED_ALLY_TEAM_CONFIG_KEY, EncodeSelectedAllyTeamConfig(selectedAllyTeam))
+	spSetConfigString(SELECTED_ALLY_TEAM_CONFIG_KEY, EncodeSelectedAllyTeamConfig(preferredAllyTeam))
 end
 
---- The graph area is the panel's only flexible child, so an explicit height only
---- makes sense while it is shown. With the graph hidden, wrap the fixed-height
---- content instead — otherwise the panel keeps claiming the graph's empty space
---- and the resize handle floats at the phantom bottom edge.
-local function ApplyPanelHeight()
-	if not document then
-		return
-	end
-	local panel = document:GetElementById('wts-panel')
-	if not panel then
-		return
-	end
-	if graphVisible and widgetHeight then
-		panel.style.height = widgetHeight .. 'px'
-	else
-		panel.style.height = 'auto'
-	end
+--- The graph-only ratio stats of window `w`: damage share over resource share, and damage dealt
+--- over damage received.
+local function PerWindowRatios(teamID, w)
+	local shares, raw = cache.perWindowShares[teamID], cache.perWindowRaw[teamID]
+	local res = ((shares.metalUsed[w] or 0) + (shares.energyUsed[w] or 0)) / 2
+	cache.perWindowDmgPerRes[teamID][w] = res > 0 and ((shares.damageDealt[w] or 0) / res) or 0
+	local dealt, recv = raw.damageDealt[w] or 0, raw.damageReceived[w] or 0
+	cache.perWindowDmgEff[teamID][w] = (dealt > 0 and recv >= 1) and (dealt / recv) or 0
 end
 
-local function UpdateDocumentPosition()
-	if document then
-		local panel = document:GetElementById('wts-panel')
-		if panel then
-			panel.style.left = widgetPosX .. 'px'
-			panel.style.top = widgetPosY .. 'px'
-			if widgetWidth then
-				panel.style.width = widgetWidth .. 'px'
+--- Add the window in progress from the engine's running totals: to the table's totals as the
+--- elapsed share of a window, and to the graph as its live point, the last full window length up
+--- to now. Writes into the caches in place, so it allocates nothing.
+local function LiveTick()
+	if not inProgress.window then
+		return
+	end
+	local frame = Spring.GetGameFrame()
+	local fraction = math_max(0, math_min(1, (frame - inProgress.window.startFrame) / inProgress.window.length))
+	local keys = StatsEngine.STAT_KEYS
+	for teamID, snapshots in pairs(inProgress.snapshots) do
+		local live, last = inProgress.totals[teamID], snapshots[#snapshots]
+		live.unitsProduced = last.unitsProduced or 0
+		if not ReadLiveTotals(teamID, live) then
+			for _, key in ipairs(keys) do
+				live[key] = last[key] or 0
+			end
+		end
+		local start = snapshots[inProgress.window.startIndex]
+		Live.CumulativeAt(snapshots, frame - inProgress.window.length, keys, inProgress.trailingStart)
+		local partial, trailing, raw = inProgress.partial[teamID], inProgress.trailing[teamID], cache.rawTotals[teamID]
+		for _, key in ipairs(keys) do
+			local value = live[key]
+			partial[key] = math_max(value - (start[key] or 0), 0)
+			trailing[key] = math_max(value - inProgress.trailingStart[key], 0)
+			raw[key] = value
+		end
+	end
+	-- Before the first complete window the graph starts at the window's start, level with the live
+	-- point: two knots, so it draws from the first update.
+	local first = windowCount + 1
+	local at = math_max(first, 2)
+	for _, group in ipairs(inProgress.groups) do
+		Live.Totals(group, inProgress.partial, fraction, cache.shares, cache.deflated)
+		for w = first, at do
+			Live.Point(group, inProgress.trailing, w, cache.perWindowRaw, cache.perWindowShares, cache.perWindowDeflated)
+		end
+		for _, teamID in ipairs(group.teamIDs) do
+			StatsEngine.Efficiency(cache.shares[teamID], group.n, cache.efficiency[teamID])
+			for w = first, at do
+				PerWindowRatios(teamID, w)
 			end
 		end
 	end
-	ApplyPanelHeight()
+	windowFrames[first] = inProgress.window.startFrame
+	windowFrames[at] = frame
+	inProgress.fraction = fraction
 end
 
---- Recompute all weighted stats from fresh snapshots.
+--- Recompute all weighted stats from fresh snapshots, over the complete windows; the window in
+--- progress is added live.
 local function RecomputeStats()
-	local allSnapshots = CollectAllTeamSnapshots()
+	local allHistories = CollectTeamHistories()
 
-	local prevAllyTeams = cachedAllyTeams
-	local prevTeamInfo = cachedTeamInfo
+	local prevTeamInfo = cache.teamInfo
 
-	cachedAllyTeams = {}
-	cachedTeamInfo = {}
+	cache.allyTeams = {}
+	cache.teamInfo = {}
+	inProgress.snapshots = {}
+	inProgress.groups = {}
+	inProgress.window = nil
 
-	local freshTeams = {} -- teamID -> allyID for teams seen in this pass
-
-	for allyID, teamSnapshots in pairs(allSnapshots) do
+	for allyID, teamHistories in pairs(allHistories) do
 		local teamIDs = {}
 		local allDeltas = {}
 
-		for teamID, snapshots in pairs(teamSnapshots) do
+		for teamID, history in pairs(teamHistories) do
 			teamIDs[#teamIDs + 1] = teamID
-			freshTeams[teamID] = allyID
-			allDeltas[teamID] = StatsEngine.AggregateDeltas(StatsEngine.ComputeDeltas(snapshots), windowAggregation)
+
+			local snapshots, deltas = history.snapshots, history.deltas
+			inProgress.snapshots[teamID] = snapshots
+			local size = Controls.Aggregation(#deltas, windowAggregation)
+			-- Complete windows only. At 1x they are the cached deltas themselves, all complete.
+			local complete = math_floor(#deltas / size)
+			local windows = StatsEngine.AggregateDeltas(deltas, size)
+			for w = #windows, complete + 1, -1 do
+				windows[w] = nil
+			end
+			allDeltas[teamID] = windows
+			snapshotDeltaCount = #deltas
+			local startIndex = complete * size + 1
+			inProgress.window = inProgress.window or {
+				startIndex = startIndex,
+				startFrame = snapshots[startIndex].frame,
+				length = size * STATS_PERIOD_FRAMES,
+			}
 
 			-- Cache team info, preserving the previously known name if the current lookup returns a fallback
 			local name, r, g, b = GetTeamPlayerInfo(teamID)
@@ -872,27 +645,33 @@ local function RecomputeStats()
 			if prev and prev.name and (name == 'Unknown' or name == ('Team ' .. teamID)) then
 				name = prev.name
 			end
-			cachedTeamInfo[teamID] = { name = name, r = r, g = g, b = b }
+			cache.teamInfo[teamID] = { name = name, r = r, g = g, b = b }
 
-			-- Cache raw totals from last snapshot
+			-- Raw totals start at the last snapshot; the live update keeps them current.
 			local lastSnap = snapshots[#snapshots]
-			cachedRawTotals[teamID] = {}
+			cache.rawTotals[teamID] = {}
 			for _, key in ipairs(StatsEngine.STAT_KEYS) do
-				cachedRawTotals[teamID][key] = lastSnap[key] or 0
+				cache.rawTotals[teamID][key] = lastSnap[key] or 0
 			end
+			inProgress.totals[teamID] = inProgress.totals[teamID] or {}
+			inProgress.partial[teamID] = inProgress.partial[teamID] or {}
+			inProgress.trailing[teamID] = inProgress.trailing[teamID] or {}
 		end
 
-		cachedAllyTeams[#cachedAllyTeams + 1] = { allyID = allyID, teamIDs = teamIDs }
+		cache.allyTeams[#cache.allyTeams + 1] = { allyID = allyID, teamIDs = teamIDs }
 
 		local shares, deflated, perWindowShares, perWindowRaw, perWindowDeflated, efficiency =
 			StatsEngine.ComputeWeightedStats(allDeltas, smoothingMode)
 
-		table.mergeInPlace(cachedShares, shares)
-		table.mergeInPlace(cachedEfficiency, efficiency)
-		table.mergeInPlace(cachedDeflated, deflated)
-		table.mergeInPlace(cachedPerWindowShares, perWindowShares)
-		table.mergeInPlace(cachedPerWindowRaw, perWindowRaw)
-		table.mergeInPlace(cachedPerWindowDeflated, perWindowDeflated)
+		table.mergeInPlace(cache.shares, shares)
+		table.mergeInPlace(cache.efficiency, efficiency)
+		table.mergeInPlace(cache.deflated, deflated)
+		-- Replaced, not merged: after a step up to a larger window size the series are shorter, and a
+		-- merge would keep the old ones' tail.
+		for teamID in pairs(perWindowRaw) do
+			cache.perWindowShares[teamID], cache.perWindowRaw[teamID], cache.perWindowDeflated[teamID] =
+				perWindowShares[teamID], perWindowRaw[teamID], perWindowDeflated[teamID]
+		end
 
 		-- Extract window frames from first team's deltas
 		if #teamIDs > 0 then
@@ -902,71 +681,34 @@ local function RecomputeStats()
 			for w = 1, windowCount do
 				windowFrames[w] = firstDeltas[w].frame
 			end
+			inProgress.groups[#inProgress.groups + 1] = Live.Freeze(perWindowRaw, perWindowShares, teamIDs, StatsEngine.STAT_KEYS, windowCount)
 		end
 	end
 
-	-- Re-add departed teams so their stats remain visible after they leave.
-	-- cachedShares/cachedRawTotals etc. are per-teamID tables that persist across
-	-- calls, so the data is still there — we just need to keep them in the ally group.
-	-- Merge fresh team info (active teams) into prev, so fresh wins and departed fill gaps.
-	table.mergeInPlace(prevTeamInfo, cachedTeamInfo)
-	cachedTeamInfo = prevTeamInfo
-
-	local allyGroupIndex = {}
-	for i, allyInfo in ipairs(cachedAllyTeams) do
-		allyGroupIndex[allyInfo.allyID] = i
-	end
-	for _, prevAllyInfo in ipairs(prevAllyTeams) do
-		for _, teamID in ipairs(prevAllyInfo.teamIDs) do
-			if not freshTeams[teamID] and cachedShares[teamID] then
-				local allyID = prevAllyInfo.allyID
-				local groupIdx = allyGroupIndex[allyID]
-				if groupIdx then
-					local tids = cachedAllyTeams[groupIdx].teamIDs
-					tids[#tids + 1] = teamID
-				else
-					cachedAllyTeams[#cachedAllyTeams + 1] = { allyID = allyID, teamIDs = { teamID } }
-					allyGroupIndex[allyID] = #cachedAllyTeams
-				end
-			end
-		end
-	end
+	-- Only teams whose stats are readable are shown: a frozen team beside live ones would skew
+	-- every share. Their names are kept, so a name lookup that falls back can reuse them.
+	table.mergeInPlace(prevTeamInfo, cache.teamInfo)
+	cache.teamInfo = prevTeamInfo
 
 	-- Compute per-window ratio stats from raw and share data.
-	cachedPerWindowDmgPerRes = {}
-	cachedPerWindowDmgEff = {}
-	for _, allyInfo in ipairs(cachedAllyTeams) do
+	cache.perWindowDmgPerRes = {}
+	cache.perWindowDmgEff = {}
+	for _, allyInfo in ipairs(cache.allyTeams) do
 		for _, teamID in ipairs(allyInfo.teamIDs) do
-			local pw = cachedPerWindowShares[teamID]
-			local pwRaw = cachedPerWindowRaw[teamID]
-			if pw then
-				local dmgShares = pw.damageDealt or {}
-				local metalShares = pw.metalUsed or {}
-				local energyShares = pw.energyUsed or {}
-				local dmgPerRes = {}
-				for w = 1, #dmgShares do
-					local dmg = dmgShares[w] or 0
-					local res = ((metalShares[w] or 0) + (energyShares[w] or 0)) / 2
-					dmgPerRes[w] = res > 0 and (dmg / res) or 0
+			local pw, pwRaw = cache.perWindowShares[teamID], cache.perWindowRaw[teamID]
+			if pw and pwRaw then
+				cache.perWindowDmgPerRes[teamID], cache.perWindowDmgEff[teamID] = {}, {}
+				for w = 1, #pw.damageDealt do
+					PerWindowRatios(teamID, w)
 				end
-				cachedPerWindowDmgPerRes[teamID] = dmgPerRes
-			end
-			if pwRaw then
-				local rawDealt = pwRaw.damageDealt or {}
-				local rawRecv = pwRaw.damageReceived or {}
-				local dmgEff = {}
-				for w = 1, #rawDealt do
-					local dealt = rawDealt[w] or 0
-					local recv = rawRecv[w] or 0
-					dmgEff[w] = (dealt > 0 and recv >= 1) and (dealt / recv) or 0
-				end
-				cachedPerWindowDmgEff[teamID] = dmgEff
 			end
 		end
 	end
+
+	LiveTick()
 end
 
---- Build the stat columns array for the data model.
+--- The table's stat columns; the stat tabs are these plus the graph-only ratio stats.
 local STAT_COLUMN_DEFS = {
 	{ key = 'unitsKilled', label = 'Kills' },
 	{ key = 'damageDealt', label = 'Dmg' },
@@ -977,80 +719,81 @@ local STAT_COLUMN_DEFS = {
 	{ key = 'metalSent', label = 'M Sent' },
 }
 
-local function BuildStatColumns()
-	local columns = {}
-	for _, def in ipairs(STAT_COLUMN_DEFS) do
-		local isSorted = sortKey == def.key
-		columns[#columns + 1] = {
-			key = def.key,
-			label = def.label,
-			active = (activeStat == def.key),
-			sort_asc = isSorted and sortAscending,
-			sort_desc = isSorted and not sortAscending,
-		}
-	end
-	return columns
+local STAT_TABS = {}
+local TABLE_COLUMNS = {}
+for _, def in ipairs(STAT_COLUMN_DEFS) do
+	STAT_TABS[#STAT_TABS + 1] = def
+	TABLE_COLUMNS[#TABLE_COLUMNS + 1] = def
 end
+STAT_TABS[#STAT_TABS + 1] = { key = 'dmgEff', label = 'DmgEff' }
+TABLE_COLUMNS[#TABLE_COLUMNS + 1] = { key = 'totalDmgEff', label = 'DmgEff', fixed = 'effW',
+	info = 'Damage dealt / damage received. 100% = broke even, 200% = dealt twice what you received.' }
+TABLE_COLUMNS[#TABLE_COLUMNS + 1] = { key = 'totalDmgPerRes', label = 'DmgPerRes', fixed = 'resW',
+	info = 'Your damage share vs your resource consumption share. 100% = average, >100% = more damage per resource than the team average.' }
 
---- Update RML data model from cached results.
-local function UpdateRMLuiData()
-	if not dm_handle then
-		return
-	end
+local TABLE_VIEWS = {
+	{ mode = 'raw', label = 'Raw' },
+	{ mode = 'share', label = 'Share / %' },
+	{ mode = 'time_weighted', label = 'Time weighted' },
+}
 
-	local hasData = windowCount > 0
+-- The table as shown: ally groups in display order, and the same rows flattened.
+local tableGroups = {} -- { { id = allyID, players = { row... } } }
+local tableRows = {}
+
+--- Build the table rows from cached results.
+local function BuildTableModel()
 	local allyTeamsData = {}
-	local statColumns = BuildStatColumns()
-	local graphStatOptions = {
-		{ key = 'dmgEff', label = 'DmgEff', active = (activeStat == 'dmgEff'), sort_asc = false, sort_desc = false },
-	}
 
-	for _, allyInfo in ipairs(cachedAllyTeams) do
+	for _, allyInfo in ipairs(cache.allyTeams) do
 		local players = {}
 		for _, teamID in ipairs(allyInfo.teamIDs) do
-			local info = cachedTeamInfo[teamID]
+			local info = cache.teamInfo[teamID]
 			if info then
 				local displayValues = {}
-				for _, col in ipairs(statColumns) do
+				for _, col in ipairs(STAT_COLUMN_DEFS) do
 					local value
 					if viewMode == 'share' then
-						local s = cachedShares[teamID] and cachedShares[teamID][col.key] or 0
+						local s = cache.shares[teamID] and cache.shares[teamID][col.key] or 0
 						if s ~= s or s == math.huge or s == -math.huge then s = 0 end
 						value = string_format('%.1f%%', s * 100)
 					elseif viewMode == 'time_weighted' then
-						local d = cachedDeflated[teamID] and cachedDeflated[teamID][col.key] or 0
+						local d = cache.deflated[teamID] and cache.deflated[teamID][col.key] or 0
 						value = FormatSI(d)
 					else -- raw
-						local r = cachedRawTotals[teamID] and cachedRawTotals[teamID][col.key] or 0
+						local r = cache.rawTotals[teamID] and cache.rawTotals[teamID][col.key] or 0
 						value = FormatSI(r)
 					end
-					displayValues[#displayValues + 1] = { value = value }
+					displayValues[#displayValues + 1] = value
 				end
 
-				local idx = cachedShares[teamID] and StatsEngine.ComputeContributionIndex(cachedShares[teamID]) or 0
+				local idx = cache.shares[teamID] and StatsEngine.ComputeContributionIndex(cache.shares[teamID]) or 0
 
 				-- Damage Efficiency: (damage dealt / damage received) * 100
 				-- Hide when either side is zero: 0% means no damage dealt (uninformative),
 				-- and dmgRecv < 1 means essentially never hit (ratio would be astronomically large).
-				local dmgDealt = cachedRawTotals[teamID] and cachedRawTotals[teamID].damageDealt or 0
-				local dmgRecv = cachedRawTotals[teamID] and cachedRawTotals[teamID].damageReceived or 0
+				local dmgDealt = cache.rawTotals[teamID] and cache.rawTotals[teamID].damageDealt or 0
+				local dmgRecv = cache.rawTotals[teamID] and cache.rawTotals[teamID].damageReceived or 0
 				local dmgEffDisplay = (dmgDealt <= 0 or dmgRecv < 1) and '' or string_format('%.0f%%', dmgDealt / dmgRecv * 100)
 
 				-- DmgRes Efficiency: damage share / resource share ratio
-				local eff = cachedEfficiency[teamID]
+				local eff = cache.efficiency[teamID]
 				local effValue = eff and eff.damagePerResource or 0
 				if effValue ~= effValue or effValue == math.huge or effValue == -math.huge then effValue = 0 end
 				local effDisplay = effValue <= 0 and '' or string_format('%.0f%%', effValue * 100)
+
+				displayValues[#displayValues + 1] = dmgEffDisplay
+				displayValues[#displayValues + 1] = effDisplay
 
 				-- Compute sort value based on current sort key and view mode
 				local sortValue
 				if sortKey then
 					if viewMode == 'share' then
-						sortValue = cachedShares[teamID] and cachedShares[teamID][sortKey] or 0
+						sortValue = cache.shares[teamID] and cache.shares[teamID][sortKey] or 0
 					elseif viewMode == 'time_weighted' then
-						sortValue = cachedDeflated[teamID] and cachedDeflated[teamID][sortKey] or 0
+						sortValue = cache.deflated[teamID] and cache.deflated[teamID][sortKey] or 0
 					else -- raw
-						sortValue = cachedRawTotals[teamID] and cachedRawTotals[teamID][sortKey] or 0
+						sortValue = cache.rawTotals[teamID] and cache.rawTotals[teamID][sortKey] or 0
 					end
 					if sortValue ~= sortValue then sortValue = 0 end -- NaN guard
 				end
@@ -1058,12 +801,9 @@ local function UpdateRMLuiData()
 				players[#players + 1] = {
 					team_id = teamID,
 					name = info.name,
-					color = string_format('rgb(%d,%d,%d)', math_floor(info.r * 255), math_floor(info.g * 255), math_floor(info.b * 255)),
-					display_values = displayValues,
+					color = { info.r, info.g, info.b },
+					values = displayValues,
 					contribution_index = idx,
-					contribution_bar_width = idx,
-					dmg_efficiency = dmgEffDisplay,
-					efficiency = effDisplay,
 					sort_value = sortValue,
 				}
 			end
@@ -1127,69 +867,50 @@ local function UpdateRMLuiData()
 		allyTeamsData = { { id = -1, players = allPlayers } }
 	end
 
-	-- nil = "All" is always valid. Validate specific ally teams against the live game list,
+	-- nil = "All" is always valid. Validate specific ally teams against the game's readable ones,
 	-- not just cached stats, because spectators can see ally teams before their stats arrive.
 	if selectedAllyTeam ~= nil then
 		local found = false
-		for _, allyInfo in ipairs(cachedAllyTeams) do
+		for _, allyInfo in ipairs(cache.allyTeams) do
 			if allyInfo.allyID == selectedAllyTeam then
 				found = true
 				break
 			end
 		end
 		if not found and HasSelectableAllyTeams() and not IsSelectableAllyTeam(selectedAllyTeam) then
-			selectedAllyTeam = nil
+			local default = DefaultAllyTeam()
+			selectedAllyTeam = IsSelectableAllyTeam(default) and default or nil
 		end
 	end
 
-	local graphModeLabels = { absolute = 'Abs', normalized = 'Norm', overlay = 'Lines' }
-
-	dm_handle.has_data = hasData
-	dm_handle.empty_text = frameCounter > 0 and 'Collecting data...' or 'Starting...'
-	dm_handle.table_visible = tableVisible
-	dm_handle.view_mode = viewMode
-	dm_handle.active_stat = activeStat
-	dm_handle.graph_mode = graphMode
-	dm_handle.graph_mode_label = graphModeLabels[graphMode] or graphMode
-	dm_handle.graph_deflated = graphDeflated
-	dm_handle.graph_deflated_label = graphDeflated and 'Time Weighted' or 'Raw'
-	dm_handle.graph_visible = graphVisible
-	dm_handle.group_by_ally = groupByAlly
-	dm_handle.group_label = groupByAlly and 'Grp' or 'Flat'
-	dm_handle.ally_team_label = selectedAllyTeam and ('Team ' .. (selectedAllyTeam + 1)) or 'All'
-	dm_handle.show_ally_selector = #cachedAllyTeams > 1
-	dm_handle.window_agg_label = windowAggregation == 1 and '1x' or (windowAggregation .. 'x')
-	dm_handle.ally_teams = allyTeamsData
-	dm_handle.stat_columns = statColumns
-	dm_handle.graph_stat_options = graphStatOptions
+	local rows = {}
+	for _, group in ipairs(allyTeamsData) do
+		for _, p in ipairs(group.players) do
+			rows[#rows + 1] = p
+		end
+	end
+	tableGroups = allyTeamsData
+	tableRows = rows
 end
 
---- Rebuild the GL display list for the graph.
-local function RebuildGraphDisplayList()
-	if graphDisplayList then
-		glDeleteList(graphDisplayList)
-		graphDisplayList = nil
-	end
-	graphTeamsInDrawOrder = {}
-
-	if windowCount < 2 then
-		return
-	end
-
-	local graphTeams = {}
-	for _, allyInfo in ipairs(cachedAllyTeams) do
+--- Teams for the graph in drawing order, with the series the active stat draws.
+--- @return table[] teams
+--- @return table[] groups { first, last } teams of each ally team, while allies are kept together
+local function GraphTeams()
+	local graphTeams, groups = {}, {}
+	for _, allyInfo in ipairs(cache.allyTeams) do
 		if not selectedAllyTeam or allyInfo.allyID == selectedAllyTeam then
 			for _, teamID in ipairs(allyInfo.teamIDs) do
-				local info = cachedTeamInfo[teamID]
+				local info = cache.teamInfo[teamID]
 				local dataSource
 				if activeStat == 'dmgPerRes' then
-					dataSource = cachedPerWindowDmgPerRes[teamID]
+					dataSource = cache.perWindowDmgPerRes[teamID]
 				elseif activeStat == 'dmgEff' then
-					dataSource = cachedPerWindowDmgEff[teamID]
+					dataSource = cache.perWindowDmgEff[teamID]
 				elseif graphDeflated then
-					dataSource = cachedPerWindowDeflated[teamID] and cachedPerWindowDeflated[teamID][activeStat]
+					dataSource = cache.perWindowDeflated[teamID] and cache.perWindowDeflated[teamID][activeStat]
 				else
-					dataSource = cachedPerWindowRaw[teamID] and cachedPerWindowRaw[teamID][activeStat]
+					dataSource = cache.perWindowRaw[teamID] and cache.perWindowRaw[teamID][activeStat]
 				end
 				local isRatioStat = activeStat == 'dmgPerRes' or activeStat == 'dmgEff'
 				if info and dataSource and #dataSource > 0 then
@@ -1198,15 +919,11 @@ local function RebuildGraphDisplayList()
 						r = info.r, g = info.g, b = info.b,
 						data = dataSource,
 						rawData = isRatioStat and dataSource
-							or (cachedPerWindowRaw[teamID] and cachedPerWindowRaw[teamID][activeStat]),
+							or (cache.perWindowRaw[teamID] and cache.perWindowRaw[teamID][activeStat]),
 					}
 				end
 			end
 		end
-	end
-
-	if #graphTeams == 0 then
-		return
 	end
 
 	for _, team in ipairs(graphTeams) do
@@ -1217,9 +934,9 @@ local function RebuildGraphDisplayList()
 
 	-- When grp mode is on, sort teams so each ally team's players are adjacent in the
 	-- stack — makes it easy to see which team holds the advantage in normalized mode.
-	if groupByAlly and #cachedAllyTeams > 1 and not selectedAllyTeam then
+	if groupByAlly and #cache.allyTeams > 1 and not selectedAllyTeam then
 		local allyGroups = {}
-		for _, allyInfo in ipairs(cachedAllyTeams) do
+		for _, allyInfo in ipairs(cache.allyTeams) do
 			local group = {}
 			for _, team in ipairs(graphTeams) do
 				for _, tid in ipairs(allyInfo.teamIDs) do
@@ -1236,7 +953,9 @@ local function RebuildGraphDisplayList()
 		table.sort(allyGroups, function(a, b) return a.total > b.total end)
 		graphTeams = {}
 		for _, ag in ipairs(allyGroups) do
+			local first = #graphTeams + 1
 			for _, t in ipairs(ag.teams) do graphTeams[#graphTeams + 1] = t end
+			groups[#groups + 1] = { first = first, last = #graphTeams }
 		end
 	else
 		if sortKey and sortAscending then
@@ -1245,153 +964,533 @@ local function RebuildGraphDisplayList()
 			table.sort(graphTeams, function(a, b) return a.cumulative > b.cumulative end)
 		end
 	end
+	return graphTeams, groups
+end
 
-	local wc = math_min(windowCount, #graphTeams[1].data)
-
-	-- Trim trailing windows whose total is near zero — the engine emits a partial window
-	-- at the current game time that hasn't accumulated stats yet, causing a cliff at the end.
-	if wc > 2 then
-		local sampleEnd = math_max(1, math_floor(wc * 0.8))
-		local avgTotal = 0
-		for w = 1, sampleEnd do
-			local t = 0
-			for _, team in ipairs(graphTeams) do t = t + math_max(team.data[w] or 0, 0) end
-			avgTotal = avgTotal + t
-		end
-		avgTotal = avgTotal / sampleEnd
-		local threshold = avgTotal * 0.3
-		while wc > 2 do
-			local t = 0
-			for _, team in ipairs(graphTeams) do t = t + math_max(team.data[wc] or 0, 0) end
-			if t >= threshold then break end
-			wc = wc - 1
-		end
+--- Rebuild the end of the graph the live point bends, with the rest of the graph's scale.
+--- @return boolean fits False when the live point outgrew the graph's top edge: rebuild it all
+local function BuildGraphTail()
+	local wc = graphWindowCount
+	if GraphModel.Scale(graphTeamsInDrawOrder, wc, graphMode, graphDeflated, wc) > graphMaxVal then
+		return false
 	end
-	graphWindowCount = wc
+	graphTail = GraphModel.Build(graphTeamsInDrawOrder, wc, graphMode, graphDeflated, graphShape.steps,
+		curveSmoothing, GraphModel.TailStart(wc, curveSmoothing), graphMaxVal, inProgress.window and inProgress.fraction or 1)
+	return true
+end
 
+--- Rebuild the graph's shape from cached results: the complete windows, then the live point a
+--- share of a gap after them.
+local function BuildGraph()
+	graphShape, graphTail = nil, nil
+	graphTeamsInDrawOrder, graphAllyGroups = {}, {}
+
+	local wc = inProgress.window and math_max(windowCount + 1, 2) or windowCount
 	if wc < 2 then
 		return
 	end
-	local wcDivisor = wc - 1
-	graphTeamsInDrawOrder = graphTeams
+	local graphTeams, groups = GraphTeams()
+	if #graphTeams == 0 then
+		return
+	end
+	graphWindowCount = wc
+	graphTeamsInDrawOrder, graphAllyGroups = graphTeams, groups
 
-	graphDisplayList = glCreateList(function()
-		if graphMode == 'overlay' then
-			local maxVal = 0
-			for _, team in ipairs(graphTeams) do
-				for w = 1, wc do
-					maxVal = math_max(maxVal, team.data[w] or 0)
-				end
-			end
-			if maxVal <= 0 then maxVal = 1 end
-			graphMaxVal = maxVal
+	-- Smooth between windows while they are far enough apart for straight segments to show.
+	local steps = math_max(1, math_min(6, math_floor(widgetWidth / (wc - 1) / 3)))
+	graphShape = GraphModel.Build(graphTeams, wc, graphMode, graphDeflated, steps, curveSmoothing, 1, nil,
+		inProgress.window and inProgress.fraction or 1)
+	graphMaxVal = graphShape.maxVal
+	BuildGraphTail()
+end
 
-			for _, team in ipairs(graphTeams) do
-				glColor(team.r, team.g, team.b, 0.5)
-				glBeginEnd(GL_TRIANGLE_STRIP, function()
-					for w = 1, wc do
-						local x = (w - 1) / wcDivisor
-						local y = (team.data[w] or 0) / maxVal
-						glVertex(x, 0)
-						glVertex(x, y)
-					end
-				end)
-				glColor(team.r, team.g, team.b, 1.0)
-				glLineWidth(2)
-				glBeginEnd(GL_LINE_STRIP, function()
-					for w = 1, wc do
-						local x = (w - 1) / wcDivisor
-						local y = (team.data[w] or 0) / maxVal
-						glVertex(x, y)
-					end
-				end)
-			end
+--------------------------------------------------------------------------------
+-- Fonts, layout and drawing
+--------------------------------------------------------------------------------
 
-		elseif graphMode == 'normalized' then
-			-- Always use raw values here. The deflated rescaling makes each ally team's
-			-- per-window sum a constant (= their mean window total), so normalizing
-			-- deflated values across teams always produces a perfectly flat boundary
-			-- regardless of actual production. Raw values give correct time-varying shares.
-			graphMaxVal = 1
-			local windowTotals = {}
-			for w = 1, wc do
-				local total = 0
-				for _, team in ipairs(graphTeams) do
-					local v = team.rawData and team.rawData[w] or team.data[w]
-					total = total + math_max(v or 0, 0)
-				end
-				windowTotals[w] = math_max(total, 1)
-			end
-			local baselines = {}
-			for w = 1, wc do baselines[w] = 0 end
-			for _, team in ipairs(graphTeams) do
-				glColor(team.r, team.g, team.b, 0.8)
-				glBeginEnd(GL_TRIANGLE_STRIP, function()
-					for w = 1, wc do
-						local x = (w - 1) / wcDivisor
-						local v = team.rawData and team.rawData[w] or team.data[w]
-						local share = (v or 0) / windowTotals[w]
-						local bottom = baselines[w]
-						glVertex(x, bottom)
-						glVertex(x, bottom + share)
-					end
-				end)
-				for w = 1, wc do
-					local v = team.rawData and team.rawData[w] or team.data[w]
-					baselines[w] = baselines[w] + (v or 0) / windowTotals[w]
-				end
-			end
+local spGetConfigFloat = Spring.GetConfigFloat
+local glPushMatrix = gl.PushMatrix
+local glPopMatrix = gl.PopMatrix
+local glTranslate = gl.Translate
 
-		else -- absolute
-			local rawWindowTotals = {}
-			local deflWindowTotals = {}
-			local maxTotal = 0
-			for w = 1, wc do
-				local rawTotal = 0
-				local deflTotal = 0
-				for _, team in ipairs(graphTeams) do
-					rawTotal = rawTotal + math_max((team.rawData and team.rawData[w]) or 0, 0)
-					deflTotal = deflTotal + math_max(team.data[w] or 0, 0)
-				end
-				rawWindowTotals[w] = rawTotal
-				deflWindowTotals[w] = math_max(deflTotal, 1e-9)
-				maxTotal = math_max(maxTotal, graphDeflated and rawTotal or deflTotal)
-			end
-			if maxTotal <= 0 then maxTotal = 1 end
-			graphMaxVal = maxTotal
+local _, vsy = spGetViewGeometry()
+local viewScale = 1
 
-			local baselines = {}
-			for w = 1, wc do baselines[w] = 0 end
-			for _, team in ipairs(graphTeams) do
-				glColor(team.r, team.g, team.b, 0.8)
-				glBeginEnd(GL_TRIANGLE_STRIP, function()
-					for w = 1, wc do
-						local x = (w - 1) / wcDivisor
-						local h
-						if graphDeflated then
-							local share = math_max(team.data[w] or 0, 0) / deflWindowTotals[w]
-							h = share * rawWindowTotals[w] / maxTotal
-						else
-							h = math_max(team.data[w] or 0, 0) / maxTotal
-						end
-						local bottom = baselines[w]
-						glVertex(x, bottom)
-						glVertex(x, bottom + h)
-					end
-				end)
-				for w = 1, wc do
-					local h
-					if graphDeflated then
-						local share = math_max(team.data[w] or 0, 0) / deflWindowTotals[w]
-						h = share * rawWindowTotals[w] / maxTotal
-					else
-						h = math_max(team.data[w] or 0, 0) / maxTotal
-					end
-					baselines[w] = baselines[w] + h
-				end
-			end
+-- Faces: the interface's own (Poppins), a heavier one for names and the title, and the
+-- numbers' (Exo 2) in two weights. Numbers 1 and 2 are the font handler's configured fonts.
+local FACE_FILES = { ui = 1, strong = 'fonts/Poppins-Medium.otf', num = 'fonts/Exo2-Regular.otf', numStrong = 2 }
+local FONT_DESIGN_SIZE = 13 -- the largest text in design pixels; smaller text scales this down
+local FONT_HANDLER_BASE_SIZE = 34 -- gui_fonthandler's size for a getFont size of 1, at 1080p
+local FONT_OUTLINE = 0.18 -- outline width as a share of the font size
+local FONT_OUTLINE_STRENGTH = 1.4
+local faces = {}
+local ownedFonts = {} -- loaded here when the font handler is missing; deleted on shutdown
+
+local function ViewScale()
+	return (vsy / 1440) * spGetConfigFloat('ui_scale', 1)
+end
+
+local function LoadFont(file, px)
+	if file ~= 1 and file ~= 2 and not VFS.FileExists(file) then
+		file = 1
+	end
+	if WG.fonts and WG.fonts.getFont then
+		local handlerScale = (vsy / 1080) * spGetConfigFloat('ui_scale', 1)
+		local size = px / (FONT_HANDLER_BASE_SIZE * handlerScale)
+		return (WG.fonts.getFont(file, size, size * FONT_OUTLINE, FONT_OUTLINE_STRENGTH))
+	end
+	local path = (file == 1 and 'fonts/Poppins-Regular.otf') or (file == 2 and 'fonts/Exo2-SemiBold.otf') or file
+	local font = gl.LoadFont(path, math_floor(px + 0.5), math_max(1, math_floor(px * FONT_OUTLINE + 0.5)), FONT_OUTLINE_STRENGTH)
+	ownedFonts[#ownedFonts + 1] = font
+	return font
+end
+
+local function LoadFonts()
+	for _, font in ipairs(ownedFonts) do
+		gl.DeleteFont(font)
+	end
+	ownedFonts = {}
+	local px = FONT_DESIGN_SIZE * viewScale * math_max(fontScale1, fontScale2, fontScale3)
+	for face, file in pairs(FACE_FILES) do
+		faces[face] = LoadFont(file, px)
+	end
+	Render.ClearFitCache()
+end
+
+local function Measure(face, text, size)
+	return faces[face]:GetTextWidth(text) * size
+end
+
+local ctx = { theme = Theme, paint = Paint, faces = faces, measure = Measure }
+
+local layout -- Layout.Compute result
+local dropdowns = {} -- Controls.Dropdowns result, in step with layout.drops
+
+-- Display lists, each rebuilt only when what it shows changes.
+local lists = {} -- display list ids by part: panel, over, graph, body, live, front, menu, tip
+-- `graph` covers the graph's background and body; `live` its live end; `front` its value and
+-- share lines.
+local stale = { panel = true, over = true, graph = true, live = true, front = true, menu = true, tip = true }
+local graphInfo -- GraphInfo() of the graph as built, shared by its body and its live end
+
+-- What the cursor is over.
+local hoverTarget -- a layout target
+local openDrop -- index of the open dropdown
+local openMenu -- Layout.Menu result
+local menuHover -- menu item under the cursor
+local graphHoverIndex -- window under the cursor in the graph
+local graphHoverBand -- band (in draw order) under the cursor in the graph
+local crossX, crossY = 0, 0
+local crossLabel, crossLabelY = '', nil
+local crossTime = '' -- game time of the window under the crosshair
+local hoverTag -- the hovered band's tag, from BandTag
+local drag -- { kind = 'move' | 'resize', ... }
+
+local BLUR_NAME = 'time_weighted_team_stats'
+local blurList
+local blurShown = false
+local blurStale = true
+
+-- Hovering these changes how the panel looks.
+local HOVER_DRAWN = { drop = true, toggle = true, close = true, stat = true, view = true, row = true, info = true }
+
+local TOOLTIP_NAME = 'time_weighted_team_stats'
+local TOGGLE_TIPS = {
+	graphVisible = { [true] = 'Hide graph', [false] = 'Show graph' },
+	tableVisible = { [true] = 'Hide table', [false] = 'Show table' },
+}
+local CLOSE_TIP = 'Hide until the next game'
+
+local function ReplaceList(list, draw, ...)
+	if list then
+		glDeleteList(list)
+	end
+	return glCreateList(draw, ...)
+end
+
+local function CloseMenu()
+	if openDrop then
+		stale.panel = true
+	end
+	openDrop, openMenu, menuHover = nil, nil, nil
+end
+
+--- @param index number|string A dropdown's index in layout.drops, or 'settings'
+local function OpenMenu(index)
+	-- The screen's bottom and left edges in panel coordinates.
+	local maxBottom, minLeft = vsy - widgetPosY, -widgetPosX
+	if index == 'settings' and layout.settings then
+		openMenu = Layout.Settings(layout, layout.settings, dropdowns, Theme.size, Measure, maxBottom, minLeft)
+	elseif layout.drops[index] then
+		openMenu = Layout.Menu(layout, layout.drops[index], dropdowns[index], Theme.size, Measure, maxBottom, minLeft)
+	else
+		CloseMenu()
+		return
+	end
+	openDrop = index
+	menuHover = nil
+	stale.menu = true
+	stale.panel = true
+end
+
+local function RecomputeLayout()
+	local allyIDs = {}
+	for i, allyInfo in ipairs(cache.allyTeams) do
+		allyIDs[i] = allyInfo.allyID
+	end
+	dropdowns = Controls.Dropdowns({
+		graphMode = graphMode,
+		graphDeflated = graphDeflated,
+		groupByAlly = groupByAlly,
+		selectedAllyTeam = selectedAllyTeam,
+		windowAggregation = windowAggregation,
+		curveSmoothing = curveSmoothing,
+	}, allyIDs, snapshotDeltaCount)
+
+	local groupSizes = {}
+	for g, group in ipairs(tableGroups) do
+		groupSizes[g] = #group.players
+	end
+
+	local previousWidth = layout and layout.width
+	layout = Layout.Compute({
+		width = widgetWidth,
+		heightRequest = widgetHeight,
+		scale = viewScale,
+		fontScales = { header = fontScale1, graph = fontScale2, table = fontScale3 },
+		hasData = inProgress.window ~= nil,
+		graphVisible = graphVisible,
+		tableVisible = tableVisible,
+		dropdowns = dropdowns,
+		tabs = STAT_TABS,
+		views = TABLE_VIEWS,
+		columns = TABLE_COLUMNS,
+		groupSizes = groupSizes,
+	}, Theme.size, Measure)
+	if layout.width ~= previousWidth then
+		graphDirty = true
+	end
+
+	hoverTarget = nil
+	stale.panel, stale.over, stale.graph, stale.live, stale.tag = true, true, true, true, true
+	blurStale = true
+	if openDrop then
+		OpenMenu(openDrop)
+	end
+end
+
+local function PanelView()
+	return {
+		hasData = inProgress.window ~= nil,
+		emptyText = frameCounter > 0 and 'Collecting data...' or 'Starting...',
+		graphVisible = graphVisible,
+		tableVisible = tableVisible,
+		activeStat = activeStat,
+		sortKey = sortKey,
+		sortAscending = sortAscending,
+		viewMode = viewMode,
+		rows = tableRows,
+		graphTeam = graphHoverBand and graphTeamsInDrawOrder[graphHoverBand] and graphTeamsInDrawOrder[graphHoverBand].teamID,
+	}
+end
+
+local function GraphInfo()
+	-- Faded until the first complete window: until then the bands are flat, the start of the game
+	-- level with now.
+	local alpha = windowCount > 0 and 1 or Theme.band.provisional
+	local colors = {}
+	for i, team in ipairs(graphTeamsInDrawOrder) do
+		colors[i] = { team.r, team.g, team.b, alpha }
+	end
+	-- With more than two ally teams their share lines replace the scale: a level would read as a share.
+	local yLabels
+	if graphMode ~= 'normalized' or #graphAllyGroups <= 2 then
+		yLabels = {}
+		for i = 1, 4 do
+			yLabels[i] = graphMode == 'normalized' and ((i * 25) .. '%') or FormatSI(graphMaxVal * (i / 4))
 		end
-	end)
+	end
+	return { colors = colors, overlay = graphMode == 'overlay', yLabels = yLabels }
+end
+
+--- The knot nearest a point `relX` (0..1) across the graph. The graph spans from its first knot
+--- to now: knots sit a window apart, except the live point, which sits only its window's elapsed
+--- share past the last one, at the right edge.
+local function KnotAt(relX)
+	local last = graphWindowCount - 2 -- where the last gap starts, in windows
+	local fraction = graphTail and graphTail.lastGap or 1
+	local pos = math_max(0, relX * (last + fraction))
+	if pos <= last then
+		return math_floor(pos + 0.5) + 1
+	end
+	return (pos - last) * 2 > fraction and graphWindowCount or graphWindowCount - 1
+end
+
+--- The share lines over the normalized graph, each a top edge labelled with the share under it:
+--- each ally team's at now, plus the hovered player's at the hovered window. With two ally
+--- teams only the bottom one's, as the top one's edge is the graph's top.
+--- @return table[]|nil lines { y (0..1 of the graph), label }, bottom to top
+local function ShareLines()
+	if graphMode ~= 'normalized' or not graphTail then
+		return nil
+	end
+	local lines = {}
+	local function add(sample, first, last)
+		local lo, up = GraphModel.EdgesAt(graphShape, graphTail, sample, first, last)
+		lines[#lines + 1] = { y = up, label = string_format('%.0f%%', (up - lo) * 100) }
+	end
+	local groups = #graphAllyGroups
+	local now = (graphWindowCount - 1) * graphTail.steps + 1
+	for i = 1, groups > 2 and groups or (groups == 2 and 1 or 0) do
+		add(now, graphAllyGroups[i].first, graphAllyGroups[i].last)
+	end
+	if graphHoverIndex and graphHoverBand then
+		add((graphHoverIndex - 1) * graphTail.steps + 1, graphHoverBand, graphHoverBand)
+		-- Their tags stack bottom to top.
+		table.sort(lines, function(a, b) return a.y < b.y end)
+	end
+	return lines
+end
+
+--- The tag on band `band` in the graph's window `wIdx`: its player, the raw window value, and
+--- where the band spans there (a Lines graph's line is a point).
+local function BandTag(wIdx, band)
+	local team = graphTeamsInDrawOrder[band]
+	local info = team and cache.teamInfo[team.teamID]
+	local value = team and team.data and team.data[wIdx]
+	if not info or value == nil then
+		return nil
+	end
+	local lo, up = GraphModel.EdgesAt(graphShape, graphTail, (wIdx - 1) * graphTail.steps + 1, band, band)
+	local tag = {
+		name = info.name,
+		value = FormatSI(value),
+		color = { info.r, info.g, info.b, 1 },
+		lo = graphMode == 'overlay' and up or lo,
+		up = up,
+	}
+	Render.FitBandTag(ctx, layout, tag)
+	return tag
+end
+
+--- Hover window `wIdx` and band `band` of the graph; nil, nil when off it. The band's tag, the
+--- share lines and the table's row follow them.
+local function SetGraphHover(wIdx, band)
+	if wIdx == graphHoverIndex and band == graphHoverBand then
+		return
+	end
+	stale.tag = true
+	stale.focus = stale.focus or band ~= graphHoverBand
+	stale.front = stale.front or graphMode == 'normalized'
+	stale.panel = stale.panel or (tableVisible and band ~= graphHoverBand)
+	graphHoverIndex, graphHoverBand = wIdx, band
+end
+
+local function UpdateHover()
+	if ShouldHidePanel() or not layout or drag then
+		if hoverTarget or openDrop then
+			hoverTarget = nil
+			stale.panel = true
+		end
+		CloseMenu()
+		SetGraphHover(nil, nil)
+		return
+	end
+
+	local mx, my = spGetMouseState()
+	local x, y = mx - widgetPosX, (vsy - my) - widgetPosY
+	local target = Layout.Hit(layout, x, y)
+
+	if target and target.kind == 'drop' then
+		if target.index ~= openDrop then
+			OpenMenu(target.index)
+		end
+	elseif openMenu and not Layout.MenuHolds(openMenu, x, y) then
+		CloseMenu()
+	end
+
+	if openMenu then
+		local item = Layout.MenuItem(openMenu, x, y)
+		if item ~= menuHover then
+			menuHover = item
+			stale.menu = true
+		end
+		if target ~= openMenu.drop and Layout.MenuHolds(openMenu, x, y) then
+			target = nil -- the menu and the gap above it cover what is under them
+		end
+	end
+
+	if target ~= hoverTarget then
+		if (hoverTarget and HOVER_DRAWN[hoverTarget.kind]) or (target and HOVER_DRAWN[target.kind]) then
+			stale.panel = true
+		end
+		hoverTarget = target
+	end
+
+	if target and target.kind == 'graph' and graphShape then
+		local g = layout.graph
+		local gh = g.y2 - g.y1
+		local relX = (x - g.x1) / (g.x2 - g.x1)
+		local span = Render.GraphSpan(graphTail)
+		-- The band as drawn under the cursor, which between windows is not where either window has it.
+		local sample = GraphModel.SampleAt(graphTail, relX * span)
+		local band = GraphModel.BandAt(graphShape, graphTail, sample, (g.y2 - y) / gh,
+			graphMode == 'overlay', Theme.size.hoverReach * layout.gs / gh)
+		local knot = KnotAt(relX)
+		-- The crosshair stands on the hovered window, where its band's span and share line are
+		-- measured; the live point sits at now, the right edge.
+		crossX, crossY = math_floor(g.x1 + (g.x2 - g.x1) * math_min(knot - 1, span) / span + 0.5), y
+		SetGraphHover(knot, band)
+	else
+		SetGraphHover(nil, nil)
+	end
+end
+
+local function DrawBlurShape(x, top, width, height, radius)
+	glPushMatrix()
+	glTranslate(x, top, 0)
+	Paint.RoundRect(0, 0, width, height, radius, Theme.color.title)
+	glPopMatrix()
+end
+
+--- Keep the guishader's blur behind the panel, and only while it shows.
+local function UpdateBlur()
+	local guishader = WG.guishader
+	if not guishader then
+		return
+	end
+	if ShouldHidePanel() or not layout then
+		if blurShown then
+			guishader.RemoveDlist(BLUR_NAME)
+			blurShown = false
+		end
+		return
+	end
+	if blurStale or not blurShown then
+		local previous = blurList
+		blurList = glCreateList(DrawBlurShape, widgetPosX, vsy - widgetPosY, layout.width, layout.height, Theme.size.corner * layout.s)
+		guishader.InsertDlist(blurList, BLUR_NAME, false, widget)
+		if previous then
+			glDeleteList(previous)
+		end
+		blurShown = true
+		blurStale = false
+	end
+end
+
+local function DrawGraphHover()
+	local g = layout.graph
+	local gs = layout.gs
+	-- In the normalized graph the hovered player's share line stands in for the crosshair's level.
+	local level = graphMode ~= 'normalized'
+	if level and crossLabelY ~= crossY then
+		local relY = 1 - (crossY - g.y1) / (g.y2 - g.y1)
+		crossLabel = graphMaxVal > 0 and FormatSI(relY * graphMaxVal) or '0'
+		crossLabelY = crossY
+	end
+	if stale.tag then
+		local seconds = (windowFrames[graphHoverIndex] or 0) / 30
+		crossTime = string_format('%d:%02d', math_floor(seconds / 60), math_floor(seconds % 60))
+		hoverTag = graphHoverBand and BandTag(graphHoverIndex, graphHoverBand)
+		stale.tag = false
+	end
+	-- The band's tag goes right of the line unless it does not fit. The time goes on the other
+	-- side if it fits there, else on the tag's side, under it.
+	local gap, pad = 2 * gs, 5 * gs
+	local timeW = Render.AxisLabelWidth(ctx, gs, crossTime)
+	local tagRight = not hoverTag or crossX + 1 + Theme.size.tagGap * gs + hoverTag.width <= g.x2
+	local timeLeft = tagRight
+	if tagRight and crossX - gap - timeW < g.x1 + pad then
+		timeLeft = false
+	elseif not tagRight and crossX + gap + timeW > g.x2 - pad then
+		timeLeft = true
+	end
+	Render.Crosshair(ctx, layout, crossX, level and crossY)
+	if hoverTag then
+		Render.BandTag(ctx, layout, crossX, hoverTag, not tagRight, timeLeft ~= tagRight)
+	end
+	Render.CrosshairLabels(ctx, layout, crossX, crossY, level and crossLabel, crossTime, timeLeft)
+end
+
+local function ShowHoverTooltip()
+	if not WG.tooltip then
+		return
+	end
+	-- Settings chips show only short labels, so their hint comes as a tooltip.
+	if menuHover and openMenu.rows and menuHover.option.hint then
+		WG.tooltip.ShowTooltip(TOOLTIP_NAME, menuHover.option.hint, nil, nil, menuHover.option.label)
+		return
+	end
+	if not hoverTarget then
+		return
+	end
+	local kind = hoverTarget.kind
+	if kind == 'info' then
+		WG.tooltip.ShowTooltip(TOOLTIP_NAME, hoverTarget.info, nil, nil, hoverTarget.title)
+	elseif kind == 'toggle' then
+		local visible = hoverTarget.id == 'graphVisible' and graphVisible or tableVisible
+		WG.tooltip.ShowTooltip(TOOLTIP_NAME, TOGGLE_TIPS[hoverTarget.id][visible])
+	elseif kind == 'close' then
+		WG.tooltip.ShowTooltip(TOOLTIP_NAME, CLOSE_TIP)
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Actions
+--------------------------------------------------------------------------------
+
+local function ApplyOption(id, value)
+	if id == 'graphMode' then
+		graphMode = value
+	elseif id == 'graphDeflated' then
+		graphDeflated = value
+	elseif id == 'groupByAlly' then
+		groupByAlly = value
+		dataDirty = true
+	elseif id == 'selectedAllyTeam' then
+		selectedAllyTeam = value or nil -- `false` is the "all teams" option
+		preferredAllyTeam = selectedAllyTeam
+		dataDirty = true
+	elseif id == 'windowAggregation' then
+		windowAggregation = value
+		RecomputeStats()
+		dataDirty = true
+	elseif id == 'curveSmoothing' then
+		curveSmoothing = value
+	end
+	graphDirty = true
+	layoutDirty = true
+	SaveUIState()
+end
+
+local function Toggle(id)
+	-- Live updates skip a hidden graph or table, so showing one again rebuilds it.
+	if id == 'graphVisible' then
+		graphVisible = not graphVisible
+		graphDirty = graphDirty or graphVisible
+	else
+		tableVisible = not tableVisible
+		dataDirty = dataDirty or tableVisible
+	end
+	layoutDirty = true
+	SaveUIState()
+end
+
+local function SetActiveStat(key)
+	activeStat, sortKey, sortAscending = Controls.SelectStat(activeStat, sortKey, sortAscending, key)
+	dataDirty = true
+	graphDirty = true
+	SaveUIState()
+end
+
+local function SetViewMode(mode)
+	viewMode = mode
+	dataDirty = true
+	SaveUIState()
+end
+
+local function ClampFontScale(value)
+	return math_max(0.5, math_min(2.0, value))
 end
 
 --------------------------------------------------------------------------------
@@ -1400,298 +1499,184 @@ end
 
 function widget:Initialize()
 	gaiaTeamID = spGetGaiaTeamID()
+	vsy = select(2, spGetViewGeometry())
+	viewScale = ViewScale()
 
 	LoadPosition()
 	LoadSize()
 	ApplyLayoutDefaultsAndRecovery()
 	LoadUIState()
 
-	widget.rmlContext = RmlUi.GetContext('shared')
-	if not widget.rmlContext then
-		Spring.Echo(WIDGET_NAME .. ': ERROR - Failed to get RML context')
-		return false
-	end
-
-	local initialModel = {
-		has_data = false,
-		empty_text = 'Starting...',
-		table_visible = tableVisible,
-		view_mode = viewMode,
-		active_stat = activeStat,
-		graph_mode = graphMode,
-		graph_mode_label = 'Norm',
-		graph_deflated = graphDeflated,
-		graph_deflated_label = graphDeflated and 'Time Weighted' or 'Raw',
-		graph_visible = graphVisible,
-		group_by_ally = groupByAlly,
-		group_label = groupByAlly and 'Grp' or 'Flat',
-		ally_team_label = 'Team ?',
-		show_ally_selector = false, -- updated to true once multiple ally teams detected
-		window_agg_label = windowAggregation == 1 and '1x' or (windowAggregation .. 'x'),
-		ally_teams = {},
-		stat_columns = BuildStatColumns(),
-		graph_stat_options = {},
-	}
-
-	dm_handle = widget.rmlContext:OpenDataModel(MODEL_NAME, initialModel)
-	if not dm_handle then
-		Spring.Echo(WIDGET_NAME .. ': ERROR - Failed to create data model')
-		return false
-	end
-
-	document = widget.rmlContext:LoadDocument(RML_PATH, widget)
-	if not document then
-		Spring.Echo(WIDGET_NAME .. ': ERROR - Failed to load document: ' .. RML_PATH)
-		widget:Shutdown()
-		return false
-	end
-
-	document:ReloadStyleSheet()
-
-	-- Apply persisted per-area font scales
-	local function applyFontScale(id, scale)
-		local el = document:GetElementById(id)
-		if el then el.style['font-size'] = math_floor(12 * scale) .. 'dp' end
-	end
-	applyFontScale('wts-title-bar', fontScale1)
-	applyFontScale('wts-stat-selector', fontScale1)
-	applyFontScale('wts-table-area', fontScale3)
-
-	lastDocumentHiddenState = nil
-	UpdateDocumentVisibility()
-
-	UpdateDocumentPosition()
-
-	-- Force initial data load instead of waiting for first STATS_UPDATE_FREQUENCY
+	-- Load data at once instead of waiting for the first live update
 	RecomputeStats()
-	UpdateRMLuiData()
-
-	return true
+	dataDirty = true
+	graphDirty = true
+	layoutDirty = true
+	fontsDirty = true
 end
 
+function widget:ViewResize(_, newY)
+	vsy = newY
+	viewScale = ViewScale()
+	ApplyLayoutDefaultsAndRecovery()
+	fontsDirty = true
+	layoutDirty = true
+end
+
+-- Dirty flags are processed here so the panel responds when paused or post-game (no GameFrame calls).
 function widget:Update()
-	if not document then
-		return
+	if fontsDirty then
+		LoadFonts()
+		fontsDirty = false
+		layoutDirty = true
 	end
-
-	UpdateDocumentVisibility()
-
-	-- Process dirty flags here so UI responds when paused/post-game (no GameFrame calls)
 	if dataDirty then
-		UpdateRMLuiData()
+		BuildTableModel()
 		dataDirty = false
+		layoutDirty = true
 	end
-
+	if layoutDirty then
+		RecomputeLayout()
+		layoutDirty = false
+	end
 	if graphDirty then
-		RebuildGraphDisplayList()
+		BuildGraph()
 		graphDirty = false
+		stale.graph, stale.live, stale.tag = true, true, true
 	end
+	if liveDirty then
+		-- Between snapshots the rows stay the same: only their values and order change, and only
+		-- the graph's live end moves.
+		liveDirty = false
+		if tableVisible then
+			BuildTableModel()
+			stale.panel = true
+		end
+		if graphVisible and graphShape then
+			if BuildGraphTail() then
+				stale.live = true
+				stale.tag = stale.tag or (graphHoverIndex or 0) > windowCount -- a knot the live update moved
+				stale.front = stale.front or graphMode == 'normalized' -- share lines at now
+			else
+				graphDirty = true -- a new top edge rescales every window: next frame
+			end
+		end
+	end
+	UpdateHover()
+	UpdateBlur()
 end
 
 function widget:PlayerChanged(playerID)
 	dataDirty = true
+	-- Player View and the viewed team decide whose stats are readable: show those at once, and
+	-- the user's own pick again once it is readable.
+	if playerID == Spring.GetMyPlayerID() then
+		selectedAllyTeam = preferredAllyTeam or DefaultAllyTeam()
+		RecomputeStats()
+		graphDirty = true
+	end
 end
 
-function widget:GameFrame()
+function widget:GameFrame(frame)
 	frameCounter = frameCounter + 1
+	if frameCounter == 1 then
+		stale.panel = true -- 'Starting...' becomes 'Collecting data...'
+	end
 
-	if frameCounter % STATS_UPDATE_FREQUENCY == 0 then
-		if HasNewSnapshots() then
-			RecomputeStats()
-			dataDirty = true
-			graphDirty = true
-		end
+	-- The engine refreshes its running totals, and takes its snapshots, after this callin: read
+	-- them the frame after. At faster game speeds this reads less often, about once a second.
+	local _, speed = Spring.GetGameSpeed()
+	if frame % (LIVE_UPDATE_FRAMES * math_max(1, math_floor((speed or 1) + 0.5))) ~= 1 then
+		return
+	end
+	if HasNewSnapshots() then
+		RecomputeStats()
+		dataDirty = true
+		graphDirty = true
+	elseif inProgress.window then
+		LiveTick()
+		liveDirty = true
 	end
 end
 
 function widget:DrawScreen()
-	if ShouldHideDocument() or not document or not graphVisible then
+	if ShouldHidePanel() or not layout then
 		return
 	end
 
-	if not graphDisplayList then
-		return
+	if stale.panel or not lists.panel then
+		lists.panel = ReplaceList(lists.panel, Render.Panel, ctx, layout, PanelView(), hoverTarget, openDrop, TABLE_COLUMNS)
+		stale.panel = false
+	end
+	if stale.over or not lists.over then
+		lists.over = ReplaceList(lists.over, Render.Over, ctx, layout)
+		stale.over = false
+	end
+	if layout.graph and (stale.graph or not lists.graph) then
+		graphInfo = GraphInfo()
+		lists.graph = ReplaceList(lists.graph, Render.GraphBack, ctx, layout)
+		-- The body stops where the live end starts.
+		lists.body = ReplaceList(lists.body, Render.GraphBands, ctx, layout, graphShape, graphInfo, 1, graphTail and graphTail.firstSample)
+		stale.graph = false
+		stale.front = true
+		stale.focus = true
+	end
+	if layout.graph and (stale.front or not lists.front) then
+		lists.front = ReplaceList(lists.front, Render.GraphFront, ctx, layout, graphInfo, ShareLines())
+		stale.front = false
+	end
+	if layout.graph and (stale.live or not lists.live) then
+		lists.live = ReplaceList(lists.live, Render.GraphBands, ctx, layout, graphTail, graphInfo)
+		stale.live = false
+		stale.focus = true
+	end
+	-- The hovered band again, drawn over the others dimmed.
+	if layout.graph and graphHoverBand and stale.focus then
+		lists.focusBody = ReplaceList(lists.focusBody, Render.GraphBands, ctx, layout, graphShape, graphInfo, 1, graphTail and graphTail.firstSample, graphHoverBand)
+		lists.focusLive = ReplaceList(lists.focusLive, Render.GraphBands, ctx, layout, graphTail, graphInfo, nil, nil, graphHoverBand)
+		stale.focus = false
+	end
+	if openMenu and (stale.menu or not lists.menu) then
+		lists.menu = ReplaceList(lists.menu, Render.Menu, ctx, layout, openMenu, menuHover)
+		stale.menu = false
 	end
 
-	-- Get graph area position from the RML element
-	local graphElement = document:GetElementById('graph-area')
-	if not graphElement then
-		return
-	end
-
-	local vsx, vsy = spGetViewGeometry()
-	local gx = graphElement.absolute_left
-	local gy = graphElement.absolute_top
-	local gw = graphElement.offset_width
-	local gh = graphElement.offset_height
-
-	if gw <= 0 or gh <= 0 then
-		return
-	end
-
-	-- RML coordinates are top-down, GL screen coordinates are bottom-up
-	local screenX = gx
-	local screenY = vsy - gy - gh
-	local screenW = gw
-	local screenH = gh
-
-	-- Draw dark background
-	glColor(0.08, 0.08, 0.1, 0.65)
-	glRect(screenX, screenY, screenX + screenW, screenY + screenH)
-
-	-- Draw subtle grid lines and Y-axis value labels
-	glColor(0.25, 0.3, 0.38, 0.6)
-	glLineWidth(1)
-	for i = 1, 3 do
-		local y = screenY + screenH * (i / 4)
-		glBeginEnd(GL.LINES, function()
-			glVertex(screenX, y)
-			glVertex(screenX + screenW, y)
-		end)
-	end
-	glColor(0.45, 0.55, 0.65, 0.75)
-	for i = 1, 4 do
-		local y = screenY + screenH * (i / 4)
-		local label
-		if graphMode == 'normalized' then
-			label = (i * 25) .. '%'
-		else
-			label = FormatSI(graphMaxVal * (i / 4))
+	glPushMatrix()
+	glTranslate(widgetPosX, vsy - widgetPosY, 0)
+	glCallList(lists.panel)
+	if layout.graph then
+		glCallList(lists.graph)
+		if graphTail then
+			-- The bands sit in time; stretched over the graph's width, now stays at its right edge.
+			local g = layout.graph
+			local span = Render.GraphSpan(graphTail)
+			glPushMatrix()
+			glTranslate(g.x1, 0, 0)
+			gl.Scale((g.x2 - g.x1) / span, 1, 1)
+			glCallList(lists.body)
+			glCallList(lists.live)
+			if graphHoverBand then
+				Paint.Rect(0, g.y1, span, g.y2, Theme.color.graphDim)
+				glCallList(lists.focusBody)
+				glCallList(lists.focusLive)
+			end
+			glPopMatrix()
 		end
-		glText(label, screenX + 2, y - 10, math_floor(8 * fontScale2), 'o')
+		glCallList(lists.front)
 	end
-	for i = 1, 3 do
-		local x = screenX + screenW * (i / 4)
-		glBeginEnd(GL.LINES, function()
-			glVertex(x, screenY)
-			glVertex(x, screenY + screenH)
-		end)
+	glCallList(lists.over)
+	if layout.graph and graphHoverIndex then
+		DrawGraphHover()
 	end
-
-	-- Transform and draw the graph
-	-- The display list uses normalized coords (0-1), we need to scale to screen coords
-	gl.PushMatrix()
-	gl.Translate(screenX, screenY, 0)
-	gl.Scale(screenW, screenH, 1)
-	glCallList(graphDisplayList)
-	gl.PopMatrix()
-
-	-- Draw border
-	glColor(0.2, 0.25, 0.3, 0.6)
-	glLineWidth(1)
-	glBeginEnd(GL.LINE_LOOP, function()
-		glVertex(screenX, screenY)
-		glVertex(screenX + screenW, screenY)
-		glVertex(screenX + screenW, screenY + screenH)
-		glVertex(screenX, screenY + screenH)
-	end)
-
-	-- Draw time labels (end time uses trimmed window count so it matches what's drawn)
-	local effectiveWC = graphWindowCount > 0 and graphWindowCount or #windowFrames
-	if windowCount > 0 and #windowFrames > 0 then
-		glColor(0.5, 0.6, 0.7, 0.7)
-		local firstFrame = windowFrames[1]
-		local lastFrame = windowFrames[math_min(effectiveWC, #windowFrames)]
-		local startMin = math_floor(firstFrame / 30 / 60)
-		local endMin = math_floor(lastFrame / 30 / 60)
-		glText(startMin .. 'm', screenX + 2, screenY - 12, math_floor(10 * fontScale2), 'o')
-		glText(endMin .. 'm', screenX + screenW - 2, screenY - 12, math_floor(10 * fontScale2), 'or')
+	if openMenu then
+		glCallList(lists.menu)
 	end
+	glPopMatrix()
 
-	-- Mouse crosshair tooltip
-	if effectiveWC >= 2 then
-		local mx, my = spGetMouseState()
-		if mx >= screenX and mx <= screenX + screenW and my >= screenY and my <= screenY + screenH then
-			-- Determine which window the mouse is over
-			local relX = (mx - screenX) / screenW
-			local wIdx = math_floor(relX * (effectiveWC - 1) + 0.5) + 1
-			wIdx = math_max(1, math_min(wIdx, effectiveWC))
-
-			-- Draw vertical crosshair line
-			glColor(0.7, 0.8, 0.9, 0.5)
-			glLineWidth(1)
-			glBeginEnd(GL.LINES, function()
-				glVertex(mx, screenY)
-				glVertex(mx, screenY + screenH)
-			end)
-
-			-- Draw horizontal crosshair line
-			glBeginEnd(GL.LINES, function()
-				glVertex(screenX, my)
-				glVertex(screenX + screenW, my)
-			end)
-
-			-- Y-axis value label
-			local relY = (my - screenY) / screenH
-			local yLabel
-			if graphMode == 'normalized' then
-				yLabel = string_format('%.0f%%', relY * 100)
-			else
-				yLabel = graphMaxVal > 0 and FormatSI(relY * graphMaxVal) or '0'
-			end
-			glColor(0.8, 0.9, 1.0, 0.8)
-			glText(yLabel, screenX + 2, my + 2, math_floor(9 * fontScale2), 'o')
-
-			-- Time label at crosshair
-			local frame = windowFrames[wIdx] or 0
-			local mins = math_floor(frame / 30 / 60)
-			local secs = math_floor((frame / 30) % 60)
-			local timeStr = string_format('%d:%02d', mins, secs)
-
-			-- Gather per-player values at this window
-			local tooltipLines = {} ---@type table[]
-			local tooltipTime = timeStr
-			-- The graph is painted from bottom to top. List it in reverse so the
-			-- tooltip reads in the same top-to-bottom order as the visible slices.
-			for i = #graphTeamsInDrawOrder, 1, -1 do
-				local team = graphTeamsInDrawOrder[i]
-				local info = cachedTeamInfo[team.teamID]
-				local value = team.data and team.data[wIdx]
-				if info and value ~= nil then
-					tooltipLines[#tooltipLines + 1] = {
-						name = info.name,
-						value = FormatSI(value),
-						r = info.r, g = info.g, b = info.b,
-					}
-				end
-			end
-
-			-- Draw tooltip background and text
-			if #tooltipLines > 0 then
-				local lineH = math_floor(12 * fontScale2)
-				local tooltipH = (#tooltipLines + 1) * lineH + 6
-				local tooltipW = math_floor(100 * fontScale2)
-				local tx = mx + 10
-				local ty = screenY + screenH - 4
-
-				-- Keep tooltip within graph bounds
-				if tx + tooltipW > screenX + screenW then
-					tx = mx - tooltipW - 10
-				end
-
-				-- Background
-				glColor(0.05, 0.05, 0.07, 0.85)
-				glRect(tx, ty - tooltipH, tx + tooltipW, ty)
-
-				-- Time header
-				glColor(0.8, 0.9, 1.0, 0.9)
-				glText(tooltipTime, tx + 4, ty - lineH + 2, math_floor(10 * fontScale2), 'o')
-
-				-- Player values
-				for i = 1, #tooltipLines do
-					local line = tooltipLines[i]
-					local ly = ty - (i + 1) * lineH + 2
-					glColor(line.r, line.g, line.b, 0.9)
-					glText(line.name, tx + 4, ly, math_floor(9 * fontScale2), 'o')
-					glColor(0.85, 0.9, 0.95, 0.9)
-					glText(line.value, tx + tooltipW - 4, ly, math_floor(9 * fontScale2), 'or')
-				end
-			end
-		end
+	if hoverTarget or openMenu then
+		Spring.SetMouseCursor('cursornormal')
+		ShowHoverTooltip()
 	end
-
-	glColor(1, 1, 1, 1)
-	glLineWidth(1)
 end
 
 function widget:RecvLuaMsg(message)
@@ -1700,235 +1685,136 @@ function widget:RecvLuaMsg(message)
 	end
 
 	lobbyOverlayActive = message:sub(#LOBBY_OVERLAY_MESSAGE_PREFIX + 1, #LOBBY_OVERLAY_MESSAGE_PREFIX + 1) == '1'
-	UpdateDocumentVisibility()
 end
 
 function widget:Shutdown()
-	if graphDisplayList then
-		glDeleteList(graphDisplayList)
-		graphDisplayList = nil
+	for _, list in pairs(lists) do
+		glDeleteList(list)
+	end
+	lists = {}
+	teamHistory = {}
+
+	if WG.guishader and blurShown then
+		WG.guishader.RemoveDlist(BLUR_NAME)
+	end
+	if blurList then
+		glDeleteList(blurList)
+		blurList = nil
 	end
 
-	if widget.rmlContext and dm_handle then
-		widget.rmlContext:RemoveDataModel(MODEL_NAME)
-		dm_handle = nil
+	for _, font in ipairs(ownedFonts) do
+		gl.DeleteFont(font)
 	end
-
-	if document then
-		document:Close()
-		document = nil
-	end
+	ownedFonts = {}
 end
 
 --------------------------------------------------------------------------------
--- RML Event Handlers
+-- Mouse
 --------------------------------------------------------------------------------
 
-function widget:CloseWidget(event)
-	closedByUser = true
-	UpdateDocumentVisibility()
+local function PanelPoint(mx, my)
+	return mx - widgetPosX, (vsy - my) - widgetPosY
 end
 
-function widget:OnDragEnd(event)
-	if not document then
+function widget:IsAbove(mx, my)
+	if ShouldHidePanel() or not layout then
+		return false
+	end
+	local x, y = PanelPoint(mx, my)
+	return Layout.Hit(layout, x, y) ~= nil or (openMenu ~= nil and Layout.MenuHolds(openMenu, x, y))
+end
+
+function widget:MousePress(mx, my, button)
+	if ShouldHidePanel() or not layout then
+		return false
+	end
+	local x, y = PanelPoint(mx, my)
+
+	if openMenu then
+		local item = Layout.MenuItem(openMenu, x, y)
+		if item then
+			if button == 1 then
+				ApplyOption(item.dropdownId, item.option.value)
+			end
+			return true
+		end
+		if Layout.MenuHolds(openMenu, x, y) then
+			return true
+		end
+	end
+
+	local target = Layout.Hit(layout, x, y)
+	if not target then
+		return false
+	end
+	if button ~= 1 then
+		return true -- clicks on the panel never reach the world behind it
+	end
+
+	local kind = target.kind
+	if kind == 'grip' then
+		drag = { kind = 'resize', x = mx, y = my, width = widgetWidth, height = layout.height }
+	elseif kind == 'move' then
+		drag = { kind = 'move', x = x, y = y }
+	elseif kind == 'toggle' then
+		Toggle(target.id)
+	elseif kind == 'close' then
+		closedByUser = true
+	elseif kind == 'stat' then
+		SetActiveStat(target.key)
+	elseif kind == 'view' then
+		SetViewMode(target.mode)
+	end
+	return true
+end
+
+function widget:MouseMove(mx, my)
+	if not drag then
 		return
 	end
-	local panel = document:GetElementById('wts-panel')
-	if panel then
-		widgetPosX = math_floor(panel.absolute_left)
-		widgetPosY = math_floor(panel.absolute_top)
-		widgetWidth = math_floor(panel.offset_width)
-		if graphVisible then
-			widgetHeight = math_floor(panel.offset_height)
-		end
-		-- Re-assert height policy: undoes any explicit height a resize drag put on
-		-- the auto-height (graph hidden) panel.
-		ApplyPanelHeight()
-		SavePosition()
-		SaveSize()
-	end
-end
-
-function widget:ToggleTable(event)
-	tableVisible = not tableVisible
-	dataDirty = true
-	SaveUIState()
-end
-
-function widget:ToggleGraph(event)
-	graphVisible = not graphVisible
-	dataDirty = true
-	ApplyPanelHeight()
-	SaveUIState()
-end
-
-function widget:CycleWindowAggregation(event)
-	-- Cycle 1→2→4→8→1, skipping levels that would produce fewer than 2 windows.
-	local levels = { 1, 2, 4, 8 }
-	local rawCount = windowCount * windowAggregation
-	local currentIdx = 1
-	for i, v in ipairs(levels) do
-		if v == windowAggregation then currentIdx = i; break end
-	end
-	for step = 1, #levels do
-		local nextIdx = (currentIdx - 1 + step) % #levels + 1
-		local candidate = levels[nextIdx]
-		if rawCount == 0 or rawCount / candidate >= 2 then
-			windowAggregation = candidate
-			break
-		end
-	end
-	RecomputeStats()
-	dataDirty = true
-	graphDirty = true
-	SaveUIState()
-end
-
-function widget:SetViewMode(event)
-	local element = event.current_element
-	if not element then
+	if drag.kind == 'move' then
+		widgetPosX = math_floor(mx - drag.x)
+		widgetPosY = math_floor((vsy - my) - drag.y)
+		blurStale = true
 		return
 	end
-	local mode = element:GetAttribute('data-mode')
-	if mode and (mode == 'time_weighted' or mode == 'share' or mode == 'raw') then
-		viewMode = mode
-		dataDirty = true
-		SaveUIState()
+	widgetWidth = math_max(MIN_WIDGET_WIDTH, math_floor(drag.width + mx - drag.x))
+	-- Only the graph stretches, so the height follows the drag only while the graph shows.
+	if graphVisible then
+		widgetHeight = math_max(MIN_WIDGET_HEIGHT, math_floor(drag.height + drag.y - my))
 	end
+	layoutDirty = true
 end
 
-function widget:SetActiveStat(event)
-	local element = event.current_element
-	if not element then
-		return
+function widget:MouseRelease()
+	if not drag then
+		return false
 	end
-	local key = element:GetAttribute('data-key')
-	if key then
-		local isGraphOnly = key == 'dmgPerRes' or key == 'dmgEff'
-		if key == activeStat then
-			-- Cycle sort for table stats only; ratio graph-only stats have no table column to sort
-			if not isGraphOnly then
-				if sortKey == key and not sortAscending then
-					sortAscending = true
-				elseif sortKey == key and sortAscending then
-					sortKey = nil
-					sortAscending = false
-				else
-					sortKey = key
-					sortAscending = false
-				end
-			end
-		else
-			activeStat = key
-			if not isGraphOnly then
-				sortKey = key
-			end
-			sortAscending = false
-		end
-		dataDirty = true
-		graphDirty = true
-		SaveUIState()
-	end
+	drag = nil
+	loadedPositionFromConfig = true
+	loadedSizeFromConfig = true
+	SavePosition()
+	SaveSize()
+	return true
 end
 
-function widget:CycleGraphMode(event)
-	if graphMode == 'normalized' then
-		graphMode = 'absolute'
-	elseif graphMode == 'absolute' then
-		graphMode = 'overlay'
-	else
-		graphMode = 'normalized'
-	end
-	dataDirty = true
-	graphDirty = true
-	SaveUIState()
-end
-
-function widget:ToggleDeflation(event)
-	graphDeflated = not graphDeflated
-	dataDirty = true
-	graphDirty = true
-	SaveUIState()
-end
-
-
-function widget:ToggleGrouping(event)
-	groupByAlly = not groupByAlly
-	dataDirty = true
-	graphDirty = true
-	SaveUIState()
-end
-
-function widget:CycleAllyTeam(event)
-	if #cachedAllyTeams < 2 then return end
-	if selectedAllyTeam == nil then
-		selectedAllyTeam = cachedAllyTeams[1].allyID
-	else
-		local currentIdx = 1
-		for i, allyInfo in ipairs(cachedAllyTeams) do
-			if allyInfo.allyID == selectedAllyTeam then
-				currentIdx = i
-				break
-			end
-		end
-		if currentIdx >= #cachedAllyTeams then
-			selectedAllyTeam = nil -- wrap back to All
-		else
-			selectedAllyTeam = cachedAllyTeams[currentIdx + 1].allyID
-		end
-	end
-	dataDirty = true
-	graphDirty = true
-	SaveUIState()
-end
-
-local function IsAboveEl(el, x, y)
-	if not el then return false end
-	local _, vsy = spGetViewGeometry()
-	local mouseY = vsy - y
-	return x >= el.absolute_left and x <= el.absolute_left + el.offset_width
-		and mouseY >= el.absolute_top and mouseY <= el.absolute_top + el.offset_height
-end
-
-function widget:IsAbove(x, y)
-	if not document or ShouldHideDocument() then return false end
-	return IsAboveEl(document:GetElementById('wts-panel'), x, y)
-end
-
-function widget:KeyPress(_, mods)
-	if mods and mods.ctrl then
-		isCtrlDown = true
-	end
-end
-
-function widget:KeyRelease(_)
+function widget:MouseWheel(up)
 	local _, ctrl = Spring.GetModKeyState()
-	isCtrlDown = ctrl
-end
-
-function widget:MouseWheel(up, _)
-	if not isCtrlDown then return false end
-	local mx, my = Spring.GetMouseState()
+	if not ctrl then return false end
+	local mx, my = spGetMouseState()
 	if not widget:IsAbove(mx, my) then return false end
-	if not document then return true end
+	local x, y = PanelPoint(mx, my)
 
 	local delta = up and 0.1 or -0.1
-	local tableEl  = document:GetElementById('wts-table-area')
-	local graphEl  = document:GetElementById('graph-area')
-	local titleEl  = document:GetElementById('wts-title-bar')
-	local statEl   = document:GetElementById('wts-stat-selector')
-
-	if IsAboveEl(tableEl, mx, my) then
-		fontScale3 = math_max(0.5, math_min(2.0, fontScale3 + delta))
-		if tableEl then tableEl.style['font-size'] = math_floor(12 * fontScale3) .. 'dp' end
-	elseif IsAboveEl(graphEl, mx, my) then
-		fontScale2 = math_max(0.5, math_min(2.0, fontScale2 + delta))
+	if layout.views and y >= layout.views.y1 then
+		fontScale3 = ClampFontScale(fontScale3 + delta)
+	elseif layout.graph and Layout.inside(layout.graph, x, y) then
+		fontScale2 = ClampFontScale(fontScale2 + delta)
 	else
-		fontScale1 = math_max(0.5, math_min(2.0, fontScale1 + delta))
-		if titleEl then titleEl.style['font-size'] = math_floor(12 * fontScale1) .. 'dp' end
-		if statEl  then statEl.style['font-size']  = math_floor(12 * fontScale1) .. 'dp' end
+		fontScale1 = ClampFontScale(fontScale1 + delta)
 	end
 
+	fontsDirty = true
 	SaveUIState()
 	return true
 end
