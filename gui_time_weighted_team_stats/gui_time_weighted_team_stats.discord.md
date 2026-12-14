@@ -44,7 +44,7 @@ You can also ask for help here or in:
 # TROUBLESHOOTING / Problems installing or running
 
 Assuming you are on windows, please run these commands in powershell, take the widget menu screenshot and post the results here or send directly to ChatGPT :slight_smile:
-## 1. 
+## 1.
 ```pwsh
 Select-String -Path "$env:LOCALAPPDATA\Programs\Beyond-All-Reason\data\log\*.*","$env:LOCALAPPDATA\Programs\Beyond-All-Reason\data\infolog.txt" -Pattern 'gui_time_weighted_team_stats' -SimpleMatch -Context 0,3 -AllMatches
 Get-ChildItem -Path "$env:LOCALAPPDATA\Programs\Beyond-All-Reason\data\LuaUI\Widgets"
